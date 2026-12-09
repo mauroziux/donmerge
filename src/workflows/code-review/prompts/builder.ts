@@ -286,7 +286,7 @@ export class ReviewPromptBuilder {
         comment.body.length > 200
           ? `${comment.body.substring(0, 200)}...`
           : comment.body;
-      lines.push(`[${index + 1}] ID:${comment.id} | File:${comment.path}:${comment.line}`);
+      lines.push(`[${index + 1}] ID:${comment.id} | File:${comment.path}:${comment.line ?? comment.originalLine ?? '?'}${typeof comment.line === 'number' ? '' : ' (outdated)'}`);
       lines.push(`    ${truncatedBody}`);
     });
 

@@ -6,6 +6,7 @@
  * with its Durable Object state and GitHub API calls.
  */
 
+import { isReraised } from './thread-resolution';
 import type {
   ReviewComment,
   ReviewResult,
@@ -297,7 +298,13 @@ export function normalizeReviewResult(
     lineComments: finalLineComments,
     criticalIssues,
     suggestions: Array.isArray(result.suggestions) ? result.suggestions : [],
-    resolvedComments: normalizeResolvedCommentIds(result.resolvedComments, previousComments),
+    // A claim is dropped when the model raised the same finding again, even if
+    // that repeat was later removed by the quality filter.
+    resolvedComments: normalizeResolvedCommentIds(result.resolvedComments, previousComments)
+      .filter((id) => {
+        const comment = previousComments?.find((previous) => previous.id === id);
+        return !comment || !isReraised(comment, { fingerprints: new Set(), lineComments: reconciledLineComments });
+      }),
     fileSummaries: Array.isArray(result.fileSummaries) ? result.fileSummaries : [],
     qualityFilterPending: qualityFilterPending || undefined,
   };

@@ -1400,8 +1400,8 @@ export async function resolveFixedComments(
     // Without a reservation a replayed step could not tell whether its POST
     // landed, so the reply is skipped and only the (idempotent) resolve runs.
     if (comment.resolutionReplyId || !reserveReply) continue;
-    if (!(await reserveReply(comment.id))) continue;
     try {
+      if (!(await reserveReply(comment.id))) continue;
       await githubFetch(
         `https://api.github.com/repos/${owner}/${repo}/pulls/${prNumber}/comments`,
         token,
@@ -1469,6 +1469,41 @@ export function parseOldSideRanges(patch: string): Array<[number, number]> {
     } else {
       oldLine += 1;
       afterDeletion = false;
+    }
+  }
+  return ranges;
+}
+
+/**
+ * Collect the new-side line numbers a unified diff changes: each added line,
+ * and for a deletion the new line it was removed before. Context is ignored.
+ */
+export function parseNewSideRanges(patch: string): Array<[number, number]> {
+  const ranges: Array<[number, number]> = [];
+  let newLine: number | null = null;
+  let afterAddition = false;
+  const mark = (line: number) => {
+    const last = ranges[ranges.length - 1];
+    if (last && line <= last[1] + 1) last[1] = Math.max(last[1], line);
+    else ranges.push([line, line]);
+  };
+  for (const raw of patch.split('\n')) {
+    const header = raw.match(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/);
+    if (header) {
+      newLine = header[2] === '0' ? Number(header[1]) + 1 : Number(header[1]);
+      afterAddition = false;
+      continue;
+    }
+    if (newLine === null || raw.startsWith('\\')) continue;
+    if (raw.startsWith('+')) {
+      mark(newLine);
+      newLine += 1;
+      afterAddition = true;
+    } else if (raw.startsWith('-')) {
+      if (!afterAddition) mark(newLine);
+    } else {
+      newLine += 1;
+      afterAddition = false;
     }
   }
   return ranges;

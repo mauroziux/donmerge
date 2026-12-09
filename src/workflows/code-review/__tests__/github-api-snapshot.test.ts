@@ -21,6 +21,7 @@ import {
   fetchRepoFile,
   resolveFixedComments,
   parseOldSideRanges,
+  parseNewSideRanges,
   fetchChangedRangesSince,
   dismissStaleChangeRequests,
 } from '../github-api';
@@ -122,6 +123,14 @@ describe('resolveFixedComments', () => {
     expect(replies).toHaveLength(1);
   });
 
+  it('still reports a resolved thread when the reply reservation throws', async () => {
+    mockFetch.mockResolvedValue(resolvedThread());
+    const resolved = await resolveFixedComments('owner', 'repo', 9, [comment], 'head', 'token', async () => {
+      throw new Error('DO unavailable');
+    });
+    expect(resolved.has(21)).toBe(true);
+  });
+
   it('does not reply again when a prior acknowledgement exists', async () => {
     mockFetch.mockResolvedValue(resolvedThread());
     await resolveFixedComments('owner', 'repo', 9, [{ ...comment, resolutionReplyId: 5 }], 'head', 'token', async () => true);
@@ -157,6 +166,14 @@ describe('parseOldSideRanges', () => {
       '\\ No newline at end of file',
     ].join('\n');
     expect(parseOldSideRanges(patch)).toEqual([[12, 12], [41, 41], [61, 61]]);
+  });
+});
+
+describe('parseNewSideRanges', () => {
+  it('collects added lines and deletion points, not context', () => {
+    const patch = ['@@ -10,4 +10,4 @@', ' a', '-b', '+B', ' c', '@@ -40,3 +40,2 @@', ' x', '-gone', ' y'].join('\n');
+    // 11 replaced; deletion of `gone` sits before new line 41.
+    expect(parseNewSideRanges(patch)).toEqual([[11, 11], [41, 41]]);
   });
 });
 

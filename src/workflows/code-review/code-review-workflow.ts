@@ -50,8 +50,9 @@ import {
   fetchChangedRangesSince,
   dismissStaleChangeRequests,
   type ChangedFileRanges,
+  parseNewSideRanges,
 } from './github-api';
-import { isVerifiedResolution, selectClaimedResolutions } from './thread-resolution';
+import { incrementalDiffTouchesAnchor, isVerifiedResolution, selectClaimedResolutions } from './thread-resolution';
 import { resolveGitHubToken } from './github-auth';
 import { buildCurrentIssues, type IssueBuilderContext } from './issue-builder';
 import { matchCurrentFindingsToStored } from './issue-matcher';
@@ -1123,8 +1124,10 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
     result: ReviewResult,
     currentFingerprints: ReadonlySet<string>,
     stillTrackedCommentIds: ReadonlySet<number>,
-    reviewedPaths: ReadonlySet<string>
+    reviewedPatches: FilePatch[],
+    incremental: boolean
   ): Promise<PreviousComment[]> {
+    const patchByPath = new Map(reviewedPatches.map((file) => [file.filename, file.patch]));
     const { owner, repo, prNumber, headSha, githubToken } = prData;
     // A withheld (unverified or quality-filtered) finding may be the same issue
     // raised again; it is not visible in lineComments, so resolve nothing.
@@ -1147,9 +1150,18 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
         }
         const changed = changesByCommit.get(from);
         if (!changed) continue;
-        // The model must have seen the file's new code in this run.
-        const currentPath = changed.get(comment.path)?.filename ?? comment.path;
-        if (!reviewedPaths.has(comment.path) && !reviewedPaths.has(currentPath)) continue;
+        const file = changed.get(comment.path);
+        if (file?.status === 'removed') {
+          // The commented file no longer exists; nothing is left to fix.
+          if (isVerifiedResolution(comment, changed, current)) verified.push(comment);
+          continue;
+        }
+        // The model must have seen the file's new code in this run...
+        const currentPath = file?.filename ?? comment.path;
+        const reviewedPatch = patchByPath.has(currentPath) ? patchByPath.get(currentPath) : patchByPath.get(comment.path);
+        if (!patchByPath.has(currentPath) && !patchByPath.has(comment.path)) continue;
+        // ...and on an incremental run, the change near the anchor itself.
+        if (incremental && !incrementalDiffTouchesAnchor(comment, reviewedPatch ? parseNewSideRanges(reviewedPatch) : undefined)) continue;
         if (isVerifiedResolution(comment, changed, current)) verified.push(comment);
       }
       console.log('Thread resolution candidates', { claimed: claimed.length, verified: verified.length });
@@ -1252,7 +1264,8 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
       result,
       new Set(currentIssues.map((issue) => issue.fingerprint)),
       stillTrackedCommentIds,
-      new Set(preparedFiles.filePatches.map((file) => file.filename))
+      preparedFiles.filePatches,
+      Boolean(preparedFiles.incrementalSince)
     );
     // Resolve the verified threads before the verdict, so the approval gate
     // only stops counting threads GitHub confirms resolved. resolveReviewThread
@@ -1278,10 +1291,22 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
           error: error instanceof Error ? error.message : String(error),
         });
       }
+      const fixedIssues = new Map<string, TrackedIssue>();
       for (const issue of storedIssues) {
         if (typeof issue.githubCommentId === 'number' && resolvedThreadIds.has(issue.githubCommentId)) {
-          updatedIssues.set(issue.id, transitionToFixed(issue, headSha));
+          const fixed = transitionToFixed(issue, headSha);
+          fixedIssues.set(issue.id, fixed);
+          updatedIssues.set(issue.id, fixed);
         }
+      }
+      // Persist the fixed transitions now (previous state + fixes only): the
+      // threads are already resolved on GitHub, so a later failure in this
+      // step must not leave their issues open in the DO.
+      if (fixedIssues.size > 0) {
+        await (processorStub as any).saveTrackedIssuesRpc(
+          storedIssues.map((issue) => fixedIssues.get(issue.id) ?? issue),
+          runId
+        );
       }
     }
 

@@ -101,3 +101,18 @@ export function isVerifiedResolution(
   }
   return true;
 }
+
+/**
+ * On an incremental run the model saw only the diff since the last reviewed
+ * commit, so that diff itself must change code near the comment's current
+ * (head) line. An outdated comment has no head line and is not resolvable here.
+ */
+export function incrementalDiffTouchesAnchor(
+  comment: PreviousComment,
+  newSideRanges: Array<[number, number]> | undefined,
+  window = RESOLUTION_LINE_WINDOW
+): boolean {
+  const line = comment.line;
+  if (!newSideRanges || typeof line !== 'number' || line <= 0) return false;
+  return newSideRanges.some(([start, end]) => start <= line + window && end >= line - window);
+}

@@ -455,6 +455,19 @@ describe('normalizeReviewResult', () => {
     ];
     expect(normalizeReviewResult(result, previous).resolvedComments).toEqual([1]);
   });
+
+  it('drops a resolution claim when the model raised the same finding again', () => {
+    const result = {
+      summary: 'Good',
+      approved: false,
+      lineComments: [{ path: 'a.ts', line: 3, side: 'RIGHT', severity: 'low', issueKey: 'race', body: 'still racy' }],
+      criticalIssues: [],
+      suggestions: [],
+      resolvedComments: [1],
+    } as unknown as ReviewResult;
+    const previous = [{ id: 1, path: 'a.ts', line: 1, body: 'racy', issueKey: 'race', resolved: false }];
+    expect(normalizeReviewResult(result, previous).resolvedComments).toEqual([]);
+  });
 });
 
 // ─── line comment quality gate / blocking semantics ──────────────────

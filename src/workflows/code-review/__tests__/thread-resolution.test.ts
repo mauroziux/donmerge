@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { anchorChanged, isReraised, isVerifiedResolution, selectClaimedResolutions } from '../thread-resolution';
+import { anchorChanged, incrementalDiffTouchesAnchor, isReraised, isVerifiedResolution, selectClaimedResolutions } from '../thread-resolution';
 import type { PreviousComment } from '../types';
 
 function previous(overrides: Partial<PreviousComment> = {}): PreviousComment {
@@ -116,5 +116,17 @@ describe('isVerifiedResolution', () => {
       fingerprints: new Set(),
       lineComments: [{ path: 'app/Bar.php', issueKey: 'race-condition' }],
     })).toBe(false);
+  });
+});
+
+describe('incrementalDiffTouchesAnchor', () => {
+  it('needs the incremental diff to change code near the current line', () => {
+    expect(incrementalDiffTouchesAnchor(previous({ line: 50 }), [[55, 56]])).toBe(true);
+    expect(incrementalDiffTouchesAnchor(previous({ line: 50 }), [[200, 201]])).toBe(false);
+  });
+
+  it('rejects outdated comments and missing patches', () => {
+    expect(incrementalDiffTouchesAnchor(previous({ line: null as unknown as number }), [[50, 50]])).toBe(false);
+    expect(incrementalDiffTouchesAnchor(previous(), undefined)).toBe(false);
   });
 });

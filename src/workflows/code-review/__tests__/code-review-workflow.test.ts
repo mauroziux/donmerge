@@ -313,7 +313,7 @@ describe('publishReview verdict matrix', () => {
       side: 'RIGHT',
     };
 
-    function setupResolutionMock(hunk: string, resolveOk = true) {
+    function setupResolutionMock(hunk: string, resolveOk = true, fileStatus = 'modified') {
       const calls: CapturedCall[] = [];
       mockFetch.mockImplementation(async (url: string, init?: RequestInit) => {
         const method = init?.method ?? 'GET';
@@ -324,7 +324,7 @@ describe('publishReview verdict matrix', () => {
             : { ok: false, status: 403, text: async () => 'Resource not accessible by integration' };
         }
         if (url.includes('/compare/oldsha...headsha')) {
-          return { ok: true, json: async () => ({ status: 'ahead', files: [{ filename: 'a.ts', status: 'modified', patch: hunk }] }) };
+          return { ok: true, json: async () => ({ status: 'ahead', files: [{ filename: 'a.ts', status: fileStatus, ...(fileStatus === 'removed' ? {} : { patch: hunk }) }] }) };
         }
         if (url.includes('/pulls/42/reviews?') && method === 'GET') {
           return { ok: true, json: async () => [{ id: 500, state: 'CHANGES_REQUESTED', user: { login: 'donmerge[bot]', type: 'Bot' } }] };
@@ -347,15 +347,18 @@ describe('publishReview verdict matrix', () => {
         incrementalSince?: string;
         seedIssues?: TrackedIssue[];
         resolveOk?: boolean;
+        fileStatus?: string;
         reviewedFiles?: string[];
+        reviewedPatches?: Array<{ filename: string; patch: string }>;
         review?: Partial<ReviewResult>;
       } = {}
     ) {
-      const calls = setupResolutionMock(hunk, options.resolveOk ?? true);
+      const calls = setupResolutionMock(hunk, options.resolveOk ?? true, options.fileStatus);
       const input = llmResult(fullCoverage(), { ...cleanReview(), resolvedComments: claimed, ...options.review });
       if (options.reviewedFiles) {
         input.preparedFiles.filePatches = options.reviewedFiles.map((filename) => ({ filename, patch: '@@ -1 +1 @@\n+ok' }));
       }
+      if (options.reviewedPatches) input.preparedFiles.filePatches = options.reviewedPatches;
       input.preparedFiles.prData.retrigger = retrigger;
       input.preparedFiles.activePreviousComments = comments;
       if (options.incrementalSince) {
@@ -403,10 +406,28 @@ describe('publishReview verdict matrix', () => {
     });
 
     it('resolves but does not dismiss change requests on an incremental run', async () => {
-      const outcome = await publish(true, [9], '@@ -18,4 +18,5 @@\n a\n b\n-c\n+C\n+D\n d', [priorThread], { incrementalSince: 'prev' });
+      const outcome = await publish(true, [9], '@@ -18,4 +18,5 @@\n a\n b\n-c\n+C\n+D\n d', [priorThread], {
+        incrementalSince: 'prev',
+        reviewedPatches: [{ filename: 'a.ts', patch: '@@ -19,2 +19,2 @@\n x\n-c\n+C' }],
+      });
       expect(outcome.resolvedThread).toBe(true);
       expect(outcome.event).toBe('COMMENT');
       expect(outcome.dismissed).toHaveLength(0);
+    });
+
+    it('does not resolve on an incremental run whose own diff is far from the anchor', async () => {
+      const outcome = await publish(true, [9], '@@ -18,4 +18,5 @@\n a\n b\n-c\n+C\n+D\n d', [priorThread], {
+        incrementalSince: 'prev',
+        reviewedPatches: [{ filename: 'a.ts', patch: '@@ -300,2 +300,2 @@\n x\n-c\n+C' }],
+      });
+      expect(outcome.resolvedThread).toBe(false);
+      expect(outcome.event).toBe('REQUEST_CHANGES');
+    });
+
+    it('resolves a thread on a file the PR deleted even though it is no longer reviewed', async () => {
+      const outcome = await publish(true, [9], '', [priorThread], { reviewedFiles: ['other.ts'], fileStatus: 'removed' });
+      expect(outcome.resolvedThread).toBe(true);
+      expect(outcome.event).toBe('COMMENT');
     });
 
     const fixHunk = '@@ -18,4 +18,5 @@\n a\n b\n-c\n+C\n+D\n d';
