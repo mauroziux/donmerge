@@ -614,6 +614,23 @@ describe('fetchReviewComments', () => {
     expect(JSON.parse(mockFetch.mock.calls[2][1].body).variables.cursor).toBe('next');
   });
 
+  it('collects human replies and recognizes a withdrawal reply', async () => {
+    mockFetch.mockResolvedValueOnce({ ok: true, json: async () => [
+      { id: 1, path: 'a.ts', line: 1, body: 'finding', user: { login: 'donmerge[bot]', type: 'Bot' } },
+      { id: 2, in_reply_to_id: 1, path: 'a.ts', line: 1, body: 'validate() already refuses this', user: { login: 'dev', type: 'User' } },
+      { id: 3, in_reply_to_id: 1, path: 'a.ts', line: 1, body: 'linked', user: { login: 'linear[bot]', type: 'Bot' } },
+      { id: 4, path: 'a.ts', line: 5, body: 'other finding', user: { login: 'donmerge[bot]', type: 'Bot' } },
+      { id: 5, in_reply_to_id: 4, path: 'a.ts', line: 5, body: '↩️ **Withdrawn** Re-checked', user: { login: 'donmerge[bot]', type: 'Bot' } },
+    ] }).mockResolvedValueOnce({ ok: true, json: async () => ({ data: { repository: { pullRequest: { reviewThreads: {
+      nodes: [], pageInfo: { hasNextPage: false, endCursor: null },
+    } } } } }) });
+    const comments = await fetchPreviousDonMergeComments('owner', 'repo', 1, 'token');
+    expect(comments.map((c) => c.id)).toEqual([1, 4]);
+    expect(comments[0].humanReplies).toEqual(['validate() already refuses this']);
+    expect(comments[1].humanReplies).toBeUndefined();
+    expect(comments[1].resolutionReplyId).toBe(5);
+  });
+
   it('keeps a thread unresolved if GitHub thread lookup fails', async () => {
     mockFetch.mockResolvedValueOnce({ ok: true, json: async () => [
       { id: 1, path: 'a.ts', line: 1, body: 'finding', user: { login: 'donmerge[bot]', type: 'Bot' } },

@@ -47,6 +47,12 @@ export interface ReviewPromptContext {
    * byte-identical for provider-side prompt caching.
    */
   incrementalSince?: string;
+  /**
+   * Scope of this prompt when it is one part of a chunked review or the run
+   * does not cover the whole PR. Rendered right above the diff (after the
+   * stable prefix) so the model only describes what it actually sees.
+   */
+  scopeNote?: string;
 }
 
 /**
@@ -243,6 +249,9 @@ export class ReviewPromptBuilder {
     // 11. Diff to review (with incremental scope note when applicable)
     if (this.context.incrementalSince) {
       this.addIncrementalScopeSection();
+    }
+    if (this.context.scopeNote?.trim()) {
+      this.addSection(this.context.scopeNote.trim());
     }
     this.addDiffSection();
 

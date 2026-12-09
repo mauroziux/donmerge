@@ -24,6 +24,8 @@ import { GitHubApiError, withBoundedRetry, isTransientGitHubError, isTransportEr
 import { isDegenerateReviewBody, DEGENERATE_BODY_FALLBACK, reviewSkipDecision } from './review-body-guard';
 
 const RESOLVED_REPLY_MARKER = '✅ **Fixed!**';
+/** Reply marker for a thread DonMerge withdrew after re-verification refuted it. */
+export const WITHDRAWN_REPLY_MARKER = '↩️ **Withdrawn**';
 const META_MARKER_PREFIX = '<!-- DONMERGE_META:';
 const REVIEW_META_PREFIX = '<!-- DONMERGE_REVIEW:';
 
@@ -1237,10 +1239,23 @@ export async function fetchPreviousDonMergeComments(
 
     const resolutionReplies = new Map<number, number>();
     for (const comment of donmergeComments) {
-      if (!comment.in_reply_to_id || !comment.body.includes(RESOLVED_REPLY_MARKER)) {
+      if (
+        !comment.in_reply_to_id ||
+        (!comment.body.includes(RESOLVED_REPLY_MARKER) && !comment.body.includes(WITHDRAWN_REPLY_MARKER))
+      ) {
         continue;
       }
       resolutionReplies.set(comment.in_reply_to_id, comment.id);
+    }
+
+    // Replies humans left under a DonMerge comment (e.g. the author explaining
+    // why a finding does not apply): evidence for re-verification.
+    const humanReplies = new Map<number, string[]>();
+    for (const comment of comments) {
+      if (!comment.in_reply_to_id || isDonmergeBotAuthor(comment.user) || comment.user?.type === 'Bot') continue;
+      const list = humanReplies.get(comment.in_reply_to_id) ?? [];
+      list.push(comment.body);
+      humanReplies.set(comment.in_reply_to_id, list);
     }
 
     const originalComments = donmergeComments.filter((comment) => !comment.in_reply_to_id);
@@ -1276,6 +1291,7 @@ export async function fetchPreviousDonMergeComments(
           codeSnippet: meta?.codeSnippet,
           resolved: resolvedIds.has(comment.id),
           resolutionReplyId,
+          ...(humanReplies.has(comment.id) ? { humanReplies: humanReplies.get(comment.id) } : {}),
           threadId: threadIds.get(comment.id),
           originalCommitId: comment.original_commit_id ?? undefined,
           originalLine: typeof comment.original_line === 'number' ? comment.original_line : undefined,
@@ -1365,7 +1381,8 @@ export async function resolveFixedComments(
   comments: PreviousComment[],
   headSha: string,
   token: string,
-  reserveReply?: (commentId: number) => Promise<boolean>
+  reserveReply?: (commentId: number) => Promise<boolean>,
+  replyBody?: (comment: PreviousComment) => string
 ): Promise<Set<number>> {
   const resolvedIds = new Set<number>();
   for (const comment of comments) {
@@ -1408,7 +1425,9 @@ export async function resolveFixedComments(
         'POST',
         {
           in_reply_to: comment.id,
-          body: `${RESOLVED_REPLY_MARKER} Addressed as of \`${headSha.slice(0, 7)}\`, so DonMerge resolved this thread. Gracias, compadre! 🤠`,
+          body: replyBody
+            ? replyBody(comment)
+            : `${RESOLVED_REPLY_MARKER} Addressed as of \`${headSha.slice(0, 7)}\`, so DonMerge resolved this thread. Gracias, compadre! 🤠`,
         }
       );
     } catch (error) {
@@ -1743,4 +1762,21 @@ export async function fetchRepoContext(
   console.log('Fetched repo context files', { owner, repo, ref, files: found });
 
   return context;
+}
+
+/**
+ * Reply posted when DonMerge withdraws one of its own threads because
+ * re-verification on the current code refuted it. The model's explanation is
+ * shortened and de-mentioned so it can never ping anyone.
+ */
+export function withdrawnReplyBody(headSha: string, explanation: string): string {
+  const reason = explanation
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/@(?=[A-Za-z0-9-])/g, '@​')
+    .slice(0, 600);
+  return (
+    `${WITHDRAWN_REPLY_MARKER} Re-checked against the full file at \`${headSha.slice(0, 7)}\`: ${reason || 'the claim does not hold on the current code.'}\n\n` +
+    'DonMerge withdrew this finding and resolved the thread. If it still applies, reopen the thread and DonMerge will keep it in mind. 🤠'
+  );
 }
