@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { anchorChanged, isReraised, selectClaimedResolutions } from '../thread-resolution';
+import { anchorChanged, isReraised, isVerifiedResolution, selectClaimedResolutions } from '../thread-resolution';
 import type { PreviousComment } from '../types';
 
 function previous(overrides: Partial<PreviousComment> = {}): PreviousComment {
@@ -73,12 +73,12 @@ describe('isReraised', () => {
 
 describe('anchorChanged', () => {
   it('is true when a hunk touches lines near the anchor', () => {
-    const changed = new Map([['app/Foo.php', { status: 'modified', oldRanges: [[55, 58]] as Array<[number, number]> }]]);
+    const changed = new Map([['app/Foo.php', { status: 'modified', filename: 'app/Foo.php', oldRanges: [[55, 58]] as Array<[number, number]> }]]);
     expect(anchorChanged(previous(), changed)).toBe(true);
   });
 
   it('is false when the file changed far from the anchor', () => {
-    const changed = new Map([['app/Foo.php', { status: 'modified', oldRanges: [[200, 210]] as Array<[number, number]> }]]);
+    const changed = new Map([['app/Foo.php', { status: 'modified', filename: 'app/Foo.php', oldRanges: [[200, 210]] as Array<[number, number]> }]]);
     expect(anchorChanged(previous(), changed)).toBe(false);
   });
 
@@ -86,12 +86,35 @@ describe('anchorChanged', () => {
     expect(anchorChanged(previous(), new Map())).toBe(false);
   });
 
-  it('is true when the file was removed or renamed', () => {
-    expect(anchorChanged(previous(), new Map([['app/Foo.php', { status: 'removed', oldRanges: null }]]))).toBe(true);
-    expect(anchorChanged(previous(), new Map([['app/Foo.php', { status: 'renamed', oldRanges: null }]]))).toBe(true);
+  it('is true when the file was removed', () => {
+    expect(anchorChanged(previous(), new Map([['app/Foo.php', { status: 'removed', filename: 'app/Foo.php', oldRanges: null }]]))).toBe(true);
+  });
+
+  it('is false for a pure rename', () => {
+    expect(anchorChanged(previous(), new Map([['app/Foo.php', { status: 'renamed', filename: 'app/Bar.php', oldRanges: [] as Array<[number, number]> }]]))).toBe(false);
+  });
+
+  it('ignores the current line when the original line is unknown', () => {
+    const changed = new Map([['app/Foo.php', { status: 'modified', filename: 'app/Foo.php', oldRanges: [[50, 50]] as Array<[number, number]> }]]);
+    expect(anchorChanged(previous({ originalLine: undefined }), changed)).toBe(false);
   });
 
   it('is false when GitHub omitted the patch for a modified file', () => {
-    expect(anchorChanged(previous(), new Map([['app/Foo.php', { status: 'modified', oldRanges: null }]]))).toBe(false);
+    expect(anchorChanged(previous(), new Map([['app/Foo.php', { status: 'modified', filename: 'app/Foo.php', oldRanges: null }]]))).toBe(false);
+  });
+});
+
+describe('isVerifiedResolution', () => {
+  const renamedWithEdit = new Map([['app/Foo.php', { status: 'renamed', filename: 'app/Bar.php', oldRanges: [[50, 52]] as Array<[number, number]> }]]);
+
+  it('accepts a renamed file edited at the anchor', () => {
+    expect(isVerifiedResolution(previous(), renamedWithEdit, noFindings)).toBe(true);
+  });
+
+  it('rejects when the finding is raised again under the new path', () => {
+    expect(isVerifiedResolution(previous(), renamedWithEdit, {
+      fingerprints: new Set(),
+      lineComments: [{ path: 'app/Bar.php', issueKey: 'race-condition' }],
+    })).toBe(false);
   });
 });

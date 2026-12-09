@@ -1397,8 +1397,10 @@ export async function resolveFixedComments(
 
     // Optional acknowledgement. Reserve before the non-idempotent POST: an
     // ambiguous response must never cause another POST.
-    if (comment.resolutionReplyId) continue;
-    if (reserveReply && !(await reserveReply(comment.id))) continue;
+    // Without a reservation a replayed step could not tell whether its POST
+    // landed, so the reply is skipped and only the (idempotent) resolve runs.
+    if (comment.resolutionReplyId || !reserveReply) continue;
+    if (!(await reserveReply(comment.id))) continue;
     try {
       await githubFetch(
         `https://api.github.com/repos/${owner}/${repo}/pulls/${prNumber}/comments`,
@@ -1421,21 +1423,53 @@ export async function resolveFixedComments(
   return resolvedIds;
 }
 
-/** One changed file between two commits, with its hunks in old-side line numbers. */
+/** One changed file between two commits, with its changed lines in old-side numbering. */
 export interface ChangedFileRanges {
   status: string;
-  /** Inclusive [start, end] line ranges on the old side touched by each hunk; null when GitHub omitted the patch. */
+  /** Current filename (differs from the lookup key for a rename's previous name). */
+  filename: string;
+  /**
+   * Inclusive [start, end] old-side ranges of deleted lines and insertion
+   * points (unchanged context lines excluded); null when GitHub omitted the patch.
+   */
   oldRanges: Array<[number, number]> | null;
 }
 
-/** Parse unified-diff hunk headers into inclusive old-side line ranges. */
+/**
+ * Collect the old-side line numbers a unified diff actually changes: each
+ * deleted line, and for an insertion the old line it is inserted before.
+ * Context lines are ignored so the hunk's surrounding context does not widen
+ * what counts as "changed".
+ */
 export function parseOldSideRanges(patch: string): Array<[number, number]> {
   const ranges: Array<[number, number]> = [];
-  for (const match of patch.matchAll(/^@@ -(\d+)(?:,(\d+))? \+\d+(?:,\d+)? @@/gm)) {
-    const start = Number(match[1]);
-    const count = match[2] === undefined ? 1 : Number(match[2]);
-    // A pure insertion (count 0) sits right after `start`.
-    ranges.push(count === 0 ? [start, start + 1] : [start, start + count - 1]);
+  let oldLine: number | null = null;
+  // Added lines right after deletions replace them; they add no new position.
+  let afterDeletion = false;
+  const mark = (line: number) => {
+    const last = ranges[ranges.length - 1];
+    if (last && line <= last[1] + 1) last[1] = Math.max(last[1], line);
+    else ranges.push([line, line]);
+  };
+  for (const raw of patch.split('\n')) {
+    const header = raw.match(/^@@ -(\d+)(?:,(\d+))? \+\d+(?:,\d+)? @@/);
+    if (header) {
+      // A hunk with an empty old side (count 0) inserts after line `start`.
+      oldLine = header[2] === '0' ? Number(header[1]) + 1 : Number(header[1]);
+      afterDeletion = false;
+      continue;
+    }
+    if (oldLine === null || raw.startsWith('\\')) continue;
+    if (raw.startsWith('-')) {
+      mark(oldLine);
+      oldLine += 1;
+      afterDeletion = true;
+    } else if (raw.startsWith('+')) {
+      if (!afterDeletion) mark(oldLine);
+    } else {
+      oldLine += 1;
+      afterDeletion = false;
+    }
   }
   return ranges;
 }
@@ -1465,6 +1499,7 @@ export async function fetchChangedRangesSince(
     for (const file of files) {
       const entry: ChangedFileRanges = {
         status: file.status,
+        filename: file.filename,
         oldRanges: typeof file.patch === 'string' ? parseOldSideRanges(file.patch) : null,
       };
       changed.set(file.filename, entry);
@@ -1492,7 +1527,17 @@ export async function dismissStaleChangeRequests(
 ): Promise<number> {
   let dismissed = 0;
   try {
-    const reviews: Array<{ id: number; state: string; user: { login?: string; type?: string } | null }> = [];
+    // A newer push may have started a run that requests changes on a newer
+    // head; this run's clean verdict only speaks for `headSha`.
+    const pr = await githubFetch<{ head?: { sha?: string } }>(
+      `https://api.github.com/repos/${owner}/${repo}/pulls/${prNumber}`,
+      token
+    );
+    if (pr.head?.sha !== headSha) {
+      console.log('Skipping review dismissal: PR head moved', { owner, repo, prNumber, headSha });
+      return 0;
+    }
+    const reviews: Array<{ id: number; state: string; commit_id?: string; user: { login?: string; type?: string } | null }> = [];
     for (let page = 1; ; page += 1) {
       const batch = await githubFetch<typeof reviews>(
         `https://api.github.com/repos/${owner}/${repo}/pulls/${prNumber}/reviews?per_page=100&page=${page}`,

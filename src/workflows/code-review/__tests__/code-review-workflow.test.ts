@@ -336,12 +336,21 @@ describe('publishReview verdict matrix', () => {
       return calls;
     }
 
-    async function publish(retrigger: boolean, claimed: number[], hunk: string, comments: PreviousComment[] = [priorThread]) {
+    async function publish(
+      retrigger: boolean,
+      claimed: number[],
+      hunk: string,
+      comments: PreviousComment[] = [priorThread],
+      options: { incrementalSince?: string; seedIssues?: TrackedIssue[] } = {}
+    ) {
       const calls = setupResolutionMock(hunk);
       const input = llmResult(fullCoverage(), { ...cleanReview(), resolvedComments: claimed });
       input.preparedFiles.prData.retrigger = retrigger;
       input.preparedFiles.activePreviousComments = comments;
-      const { stub } = setupProcessorStub([]);
+      if (options.incrementalSince) {
+        (input.preparedFiles as WorkflowPreparedFiles & { incrementalSince?: string }).incrementalSince = options.incrementalSince;
+      }
+      const { stub, saved } = setupProcessorStub(options.seedIssues ?? []);
       await (makeWorkflow() as unknown as { publishReview: (r: unknown, s: unknown) => Promise<void> }).publishReview(input, stub);
       const review = calls.find((call) => call.url.endsWith('/pulls/42/reviews') && call.method === 'POST')?.body as { event: string };
       return {
@@ -349,11 +358,12 @@ describe('publishReview verdict matrix', () => {
         event: review?.event,
         resolvedThread: calls.some((call) => call.url.endsWith('/graphql')),
         dismissed: calls.filter((call) => call.url.includes('/dismissals')),
+        saved,
       };
     }
 
     it('resolves a claimed thread whose code changed, posts a clean verdict and dismisses stale change requests', async () => {
-      const outcome = await publish(true, [9], '@@ -18,4 +18,6 @@');
+      const outcome = await publish(true, [9], '@@ -18,4 +18,5 @@\n a\n b\n-c\n+C\n+D\n d');
       expect(outcome.resolvedThread).toBe(true);
       expect(outcome.event).toBe('COMMENT');
       expect(outcome.dismissed).toHaveLength(1);
@@ -368,14 +378,28 @@ describe('publishReview verdict matrix', () => {
     });
 
     it('does not resolve a thread the model did not claim', async () => {
-      const outcome = await publish(true, [], '@@ -18,4 +18,6 @@');
+      const outcome = await publish(true, [], '@@ -18,4 +18,5 @@\n a\n b\n-c\n+C\n+D\n d');
       expect(outcome.resolvedThread).toBe(false);
       expect(outcome.event).toBe('REQUEST_CHANGES');
       expect(outcome.dismissed).toHaveLength(0);
     });
 
+    it('marks the tracked issue behind a resolved thread as fixed', async () => {
+      const issue = createTrackedIssue({ filePath: 'a.ts', status: 'open', githubCommentId: 9 });
+      const outcome = await publish(true, [9], '@@ -18,4 +18,5 @@\n a\n b\n-c\n+C\n+D\n d', [priorThread], { seedIssues: [issue] });
+      expect(outcome.resolvedThread).toBe(true);
+      expect(outcome.saved.at(-1)?.find((saved) => saved.id === issue.id)?.status).toBe('fixed');
+    });
+
+    it('resolves but does not dismiss change requests on an incremental run', async () => {
+      const outcome = await publish(true, [9], '@@ -18,4 +18,5 @@\n a\n b\n-c\n+C\n+D\n d', [priorThread], { incrementalSince: 'prev' });
+      expect(outcome.resolvedThread).toBe(true);
+      expect(outcome.event).toBe('COMMENT');
+      expect(outcome.dismissed).toHaveLength(0);
+    });
+
     it('does not dismiss change requests on a run that never checked prior threads', async () => {
-      const outcome = await publish(false, [], '@@ -18,4 +18,6 @@', []);
+      const outcome = await publish(false, [], '@@ -18,4 +18,5 @@\n a\n b\n-c\n+C\n+D\n d', []);
       expect(outcome.event).toBe('COMMENT');
       expect(outcome.dismissed).toHaveLength(0);
     });

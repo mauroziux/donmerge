@@ -10,8 +10,7 @@
  *    finding again in this run.
  * 2. The code the comment was anchored to actually changed since the comment
  *    was posted (GitHub compare between the comment's original commit and the
- *    reviewed head touches lines near the anchor, or the file was removed or
- *    renamed).
+ *    reviewed head changes lines near the anchor, or the file was removed).
  *
  * Anything short of both stays outstanding, and the approval gate keeps
  * withholding approval for it, exactly as before.
@@ -75,10 +74,30 @@ export function anchorChanged(
 ): boolean {
   const file = changed.get(comment.path);
   if (!file) return false;
-  if (file.status === 'removed' || file.status === 'renamed') return true;
-  const anchor = comment.originalLine ?? comment.line;
+  if (file.status === 'removed') return true;
+  // Renames are judged by their content changes like any other file: a pure
+  // rename carries no changed lines and is not evidence of a fix.
+  const anchor = comment.originalLine;
   if (!file.oldRanges || typeof anchor !== 'number' || anchor <= 0) return false;
   const low = anchor - window;
   const high = anchor + window;
   return file.oldRanges.some(([start, end]) => start <= high && end >= low);
+}
+
+/**
+ * Both signals together, plus the re-raise check at a renamed file's new path
+ * (the current run reports findings under the new name).
+ */
+export function isVerifiedResolution(
+  comment: PreviousComment,
+  changed: ReadonlyMap<string, ChangedFileRanges>,
+  current: CurrentFindingKeys
+): boolean {
+  if (!anchorChanged(comment, changed)) return false;
+  const file = changed.get(comment.path);
+  if (file && file.filename !== comment.path &&
+      isReraised({ ...comment, path: file.filename, fingerprint: undefined }, current)) {
+    return false;
+  }
+  return true;
 }
