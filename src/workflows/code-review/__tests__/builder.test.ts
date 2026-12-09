@@ -627,3 +627,20 @@ describe('ReviewPromptBuilder — incremental scope (cost control)', () => {
     expect(fullAPrefix.length).toBeGreaterThan(0);
   });
 });
+
+describe('review scope note', () => {
+  it('renders the scope note right above the diff', () => {
+    const prompt = buildReviewPrompt(createReviewPromptContext({
+      diffText: 'FILE: app/X.php\n@@ -1 +1 @@\n+x',
+      scopeNote: 'REVIEW SCOPE:\nThis is part 2 of 3.',
+    }));
+    const note = prompt.indexOf('REVIEW SCOPE:');
+    const diff = prompt.indexOf('FILE: app/X.php');
+    expect(note).toBeGreaterThan(-1);
+    expect(note).toBeLessThan(diff);
+  });
+
+  it('omits it when absent', () => {
+    expect(buildReviewPrompt(createReviewPromptContext())).not.toContain('REVIEW SCOPE:');
+  });
+});

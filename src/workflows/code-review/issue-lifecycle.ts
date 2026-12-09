@@ -40,3 +40,7 @@ export function transitionToFixed(issue: TrackedIssue, commitSha: string): Track
 export function transitionToReintroduced(issue: TrackedIssue, commitSha: string): TrackedIssue {
   return transitionToStatus(issue, 'reintroduced', commitSha);
 }
+
+export function transitionToDismissed(issue: TrackedIssue, commitSha: string): TrackedIssue {
+  return transitionToStatus(issue, 'dismissed', commitSha);
+}
