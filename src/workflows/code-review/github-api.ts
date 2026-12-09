@@ -1492,7 +1492,16 @@ export async function fetchChangedRangesSince(
       status?: string;
       files?: Array<{ filename: string; previous_filename?: string; status: string; patch?: string }>;
     }>(`https://api.github.com/repos/${owner}/${repo}/compare/${fromSha}...${headSha}`, token);
-    if (compare.status !== 'ahead' && compare.status !== 'identical') return null;
+    if (compare.status !== 'ahead' && compare.status !== 'identical') {
+      console.warn('Comment commit is not an ancestor of head (rebase or force-push); not auto-resolving', {
+        owner,
+        repo,
+        fromSha,
+        headSha,
+        status: compare.status,
+      });
+      return null;
+    }
     const files = compare.files ?? [];
     if (files.length >= 300) return null;
     const changed = new Map<string, ChangedFileRanges>();

@@ -313,13 +313,15 @@ describe('publishReview verdict matrix', () => {
       side: 'RIGHT',
     };
 
-    function setupResolutionMock(hunk: string) {
+    function setupResolutionMock(hunk: string, resolveOk = true) {
       const calls: CapturedCall[] = [];
       mockFetch.mockImplementation(async (url: string, init?: RequestInit) => {
         const method = init?.method ?? 'GET';
         calls.push({ url, method, body: init?.body ? JSON.parse(init.body as string) : undefined });
         if (url.endsWith('/graphql')) {
-          return { ok: true, json: async () => ({ data: { resolveReviewThread: { thread: { isResolved: true } } } }) };
+          return resolveOk
+            ? { ok: true, json: async () => ({ data: { resolveReviewThread: { thread: { isResolved: true } } } }) }
+            : { ok: false, status: 403, text: async () => 'Resource not accessible by integration' };
         }
         if (url.includes('/compare/oldsha...headsha')) {
           return { ok: true, json: async () => ({ status: 'ahead', files: [{ filename: 'a.ts', status: 'modified', patch: hunk }] }) };
@@ -341,10 +343,19 @@ describe('publishReview verdict matrix', () => {
       claimed: number[],
       hunk: string,
       comments: PreviousComment[] = [priorThread],
-      options: { incrementalSince?: string; seedIssues?: TrackedIssue[] } = {}
+      options: {
+        incrementalSince?: string;
+        seedIssues?: TrackedIssue[];
+        resolveOk?: boolean;
+        reviewedFiles?: string[];
+        review?: Partial<ReviewResult>;
+      } = {}
     ) {
-      const calls = setupResolutionMock(hunk);
-      const input = llmResult(fullCoverage(), { ...cleanReview(), resolvedComments: claimed });
+      const calls = setupResolutionMock(hunk, options.resolveOk ?? true);
+      const input = llmResult(fullCoverage(), { ...cleanReview(), resolvedComments: claimed, ...options.review });
+      if (options.reviewedFiles) {
+        input.preparedFiles.filePatches = options.reviewedFiles.map((filename) => ({ filename, patch: '@@ -1 +1 @@\n+ok' }));
+      }
       input.preparedFiles.prData.retrigger = retrigger;
       input.preparedFiles.activePreviousComments = comments;
       if (options.incrementalSince) {
@@ -396,6 +407,26 @@ describe('publishReview verdict matrix', () => {
       expect(outcome.resolvedThread).toBe(true);
       expect(outcome.event).toBe('COMMENT');
       expect(outcome.dismissed).toHaveLength(0);
+    });
+
+    const fixHunk = '@@ -18,4 +18,5 @@\n a\n b\n-c\n+C\n+D\n d';
+
+    it('keeps withholding approval when GitHub refuses to resolve the thread', async () => {
+      const outcome = await publish(true, [9], fixHunk, [priorThread], { resolveOk: false });
+      expect(outcome.resolvedThread).toBe(true);
+      expect(outcome.event).toBe('REQUEST_CHANGES');
+      expect(outcome.dismissed).toHaveLength(0);
+    });
+
+    it('does not resolve a thread in a file this run did not review', async () => {
+      const outcome = await publish(true, [9], fixHunk, [priorThread], { reviewedFiles: ['other.ts'] });
+      expect(outcome.resolvedThread).toBe(false);
+      expect(outcome.event).toBe('REQUEST_CHANGES');
+    });
+
+    it('does not resolve anything while a finding is withheld by verification', async () => {
+      const outcome = await publish(true, [9], fixHunk, [priorThread], { review: { verificationPending: true } });
+      expect(outcome.resolvedThread).toBe(false);
     });
 
     it('does not dismiss change requests on a run that never checked prior threads', async () => {

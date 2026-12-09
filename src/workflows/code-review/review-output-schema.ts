@@ -71,7 +71,8 @@ export const ReviewOutputSchema = v.object(
     lineComments: v.array(ReviewCommentSchema, 'missing lineComments'),
     criticalIssues: v.array(v.string(), 'missing criticalIssues'),
     suggestions: v.array(v.string(), 'missing suggestions'),
-    resolvedComments: v.optional(v.array(v.number())),
+    // Numeric strings are tolerated; normalizeResolvedCommentIds coerces them.
+    resolvedComments: v.optional(v.array(v.union([v.number(), v.string()]))),
     fileSummaries: v.optional(
       v.array(
         v.object({

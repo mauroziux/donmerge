@@ -94,6 +94,10 @@ describe('parseReviewOutput — required arrays (no silent empty approval)', () 
     });
     expect(parsed.ok).toBe(true);
   });
+
+  it('accepts numeric-string resolvedComments ids', () => {
+    expect(parseReviewOutput({ ...validOutput(), resolvedComments: ['2034567890', 3] }).ok).toBe(true);
+  });
 });
 
 describe('parseReviewOutput — lineComment contract', () => {

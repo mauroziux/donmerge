@@ -1122,9 +1122,13 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
     activePreviousComments: PreviousComment[],
     result: ReviewResult,
     currentFingerprints: ReadonlySet<string>,
-    stillTrackedCommentIds: ReadonlySet<number>
+    stillTrackedCommentIds: ReadonlySet<number>,
+    reviewedPaths: ReadonlySet<string>
   ): Promise<PreviousComment[]> {
     const { owner, repo, prNumber, headSha, githubToken } = prData;
+    // A withheld (unverified or quality-filtered) finding may be the same issue
+    // raised again; it is not visible in lineComments, so resolve nothing.
+    if (result.verificationPending || result.qualityFilterPending) return [];
     try {
       const current = { fingerprints: currentFingerprints, lineComments: result.lineComments };
       const claimed = selectClaimedResolutions(activePreviousComments, result.resolvedComments, current)
@@ -1142,7 +1146,11 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
           );
         }
         const changed = changesByCommit.get(from);
-        if (changed && isVerifiedResolution(comment, changed, current)) verified.push(comment);
+        if (!changed) continue;
+        // The model must have seen the file's new code in this run.
+        const currentPath = changed.get(comment.path)?.filename ?? comment.path;
+        if (!reviewedPaths.has(comment.path) && !reviewedPaths.has(currentPath)) continue;
+        if (isVerifiedResolution(comment, changed, current)) verified.push(comment);
       }
       console.log('Thread resolution candidates', { claimed: claimed.length, verified: verified.length });
       return verified;
@@ -1231,9 +1239,8 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
 
     // Prior DonMerge threads this run verified as addressed (the model claimed
     // the fix, did not re-raise it, AND the anchored code changed since the
-    // comment). A finding the matcher still sees as persisting or reintroduced
-    // is never treated as fixed. Threads are resolved only after the review
-    // publishes, so a failed run never leaves threads resolved without a verdict.
+    // comment) in a file this run reviewed. A finding the matcher still sees as
+    // persisting or reintroduced is never treated as fixed.
     const stillTrackedCommentIds = new Set(
       [...matchResult.persistingIssues, ...matchResult.reintroducedIssues]
         .map((issue) => issue.githubCommentId)
@@ -1244,10 +1251,41 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
       activePreviousComments,
       result,
       new Set(currentIssues.map((issue) => issue.fingerprint)),
-      stillTrackedCommentIds
+      stillTrackedCommentIds,
+      new Set(preparedFiles.filePatches.map((file) => file.filename))
     );
-    const verifiedIds = new Set(verifiedResolutions.map((comment) => comment.id));
-    const outstandingComments = activePreviousComments.filter((comment) => !verifiedIds.has(comment.id));
+    // Resolve the verified threads before the verdict, so the approval gate
+    // only stops counting threads GitHub confirms resolved. resolveReviewThread
+    // is idempotent and the acknowledgement is reserved, so a replayed step
+    // does not duplicate anything.
+    let resolvedThreadIds = new Set<number>();
+    if (verifiedResolutions.length > 0) {
+      try {
+        resolvedThreadIds = await resolveFixedComments(
+          owner,
+          repo,
+          prNumber,
+          verifiedResolutions,
+          headSha,
+          githubToken,
+          runId ? (commentId) => (processorStub as any).reserveFixedReply(runId, commentId) : undefined
+        );
+      } catch (error) {
+        console.warn('Failed to resolve verified threads', {
+          owner,
+          repo,
+          prNumber,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+      for (const issue of storedIssues) {
+        if (typeof issue.githubCommentId === 'number' && resolvedThreadIds.has(issue.githubCommentId)) {
+          updatedIssues.set(issue.id, transitionToFixed(issue, headSha));
+        }
+      }
+    }
+
+    const outstandingComments = activePreviousComments.filter((comment) => !resolvedThreadIds.has(comment.id));
 
     // Approval gate: never approve while prior DonMerge threads are unresolved.
     // Degrades (approved -> false, blocking REQUEST_CHANGES) rather than throwing,
@@ -1289,36 +1327,6 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
       (comments) => { expectedComments = comments; },
       new Set(reintroduced.map((issue) => issue.fingerprint))
     );
-
-    // Resolve the verified threads now that the verdict that relies on them is
-    // published. resolveReviewThread is idempotent and the acknowledgement is
-    // reserved, so a replayed step does not duplicate anything.
-    let resolvedThreadIds = new Set<number>();
-    if (verifiedResolutions.length > 0) {
-      try {
-        resolvedThreadIds = await resolveFixedComments(
-          owner,
-          repo,
-          prNumber,
-          verifiedResolutions,
-          headSha,
-          githubToken,
-          runId ? (commentId) => (processorStub as any).reserveFixedReply(runId, commentId) : undefined
-        );
-      } catch (error) {
-        console.warn('Failed to resolve verified threads', {
-          owner,
-          repo,
-          prNumber,
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
-      for (const issue of storedIssues) {
-        if (typeof issue.githubCommentId === 'number' && resolvedThreadIds.has(issue.githubCommentId)) {
-          updatedIssues.set(issue.id, transitionToFixed(issue, headSha));
-        }
-      }
-    }
 
     // A COMMENT review does not lift an earlier CHANGES_REQUESTED on GitHub.
     // Once this run is a complete, clean verdict, dismiss DonMerge's stale

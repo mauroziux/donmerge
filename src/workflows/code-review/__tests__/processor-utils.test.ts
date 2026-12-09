@@ -447,7 +447,7 @@ describe('normalizeReviewResult', () => {
       lineComments: [],
       criticalIssues: [],
       suggestions: [],
-      resolvedComments: [1, 2, 3, 1, 4.5],
+      resolvedComments: [1, 2, 3, 1, 4.5, '1'],
     } as unknown as ReviewResult;
     const previous = [
       { id: 1, path: 'a.ts', line: 1, body: 'x', resolved: false },
