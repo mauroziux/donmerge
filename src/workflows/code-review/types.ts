@@ -234,6 +234,14 @@ export interface PreviousComment {
   codeSnippet?: string;
   resolved?: boolean;
   resolutionReplyId?: number;
+  /** GraphQL node id of the review thread this comment opened (for resolveReviewThread). */
+  threadId?: string;
+  /** Commit the comment was originally anchored to. */
+  originalCommitId?: string;
+  /** Line in `originalCommitId` the comment was originally anchored to. */
+  originalLine?: number;
+  /** Diff side the comment was anchored to. */
+  side?: 'LEFT' | 'RIGHT';
 }
 
 export type IssueStatus = 'new' | 'open' | 'fixed' | 'reintroduced' | 'dismissed';

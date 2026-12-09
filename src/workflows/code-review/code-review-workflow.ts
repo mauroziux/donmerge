@@ -46,7 +46,12 @@ import {
   fetchPrFilesBetween,
   supersedeBaseChangedReviews,
   updatePRDescription,
+  resolveFixedComments,
+  fetchChangedRangesSince,
+  dismissStaleChangeRequests,
+  type ChangedFileRanges,
 } from './github-api';
+import { anchorChanged, selectClaimedResolutions } from './thread-resolution';
 import { resolveGitHubToken } from './github-auth';
 import { buildCurrentIssues, type IssueBuilderContext } from './issue-builder';
 import { matchCurrentFindingsToStored } from './issue-matcher';
@@ -1107,6 +1112,66 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
   }
 
   /**
+   * Resolve prior DonMerge threads verified as addressed in this run. Returns
+   * the ids of comments whose thread GitHub now reports resolved. Never throws:
+   * a failure leaves the thread outstanding, which keeps approval withheld.
+   */
+  private async resolveAddressedThreads(
+    prData: PrData,
+    activePreviousComments: PreviousComment[],
+    result: ReviewResult,
+    currentFingerprints: ReadonlySet<string>,
+    processorStub: DurableObjectStub,
+    runId?: string
+  ): Promise<Set<number>> {
+    const { owner, repo, prNumber, headSha, githubToken } = prData;
+    try {
+      const claimed = selectClaimedResolutions(activePreviousComments, result.resolvedComments, {
+        fingerprints: currentFingerprints,
+        lineComments: result.lineComments,
+      });
+      if (claimed.length === 0) return new Set();
+
+      const changesByCommit = new Map<string, Map<string, ChangedFileRanges> | null>();
+      const verified: PreviousComment[] = [];
+      for (const comment of claimed) {
+        const from = comment.originalCommitId!;
+        if (!changesByCommit.has(from)) {
+          changesByCommit.set(
+            from,
+            from === headSha ? null : await fetchChangedRangesSince(owner, repo, from, headSha, githubToken)
+          );
+        }
+        const changed = changesByCommit.get(from);
+        if (changed && anchorChanged(comment, changed)) verified.push(comment);
+      }
+      console.log('Thread resolution candidates', {
+        claimed: claimed.length,
+        verified: verified.length,
+      });
+      if (verified.length === 0) return new Set();
+
+      return await resolveFixedComments(
+        owner,
+        repo,
+        prNumber,
+        verified,
+        headSha,
+        githubToken,
+        runId ? (commentId) => (processorStub as any).reserveFixedReply(runId, commentId) : undefined
+      );
+    } catch (error) {
+      console.warn('Thread resolution failed; keeping threads outstanding', {
+        owner,
+        repo,
+        prNumber,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return new Set();
+    }
+  }
+
+  /**
    * Step 4: Publish review, update tracked issues, complete check run.
    */
   private async publishReview(
@@ -1178,11 +1243,24 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
       ),
     });
 
+    // Resolve prior DonMerge threads that this run verified as addressed (the
+    // model claimed the fix, did not re-raise it, AND the anchored code changed
+    // since the comment). Only threads GitHub confirms resolved stop counting.
+    const resolvedThisRun = await this.resolveAddressedThreads(
+      prData,
+      activePreviousComments,
+      result,
+      new Set(currentIssues.map((issue) => issue.fingerprint)),
+      processorStub,
+      runId
+    );
+    const outstandingComments = activePreviousComments.filter((comment) => !resolvedThisRun.has(comment.id));
+
     // Approval gate: never approve while prior DonMerge threads are unresolved.
     // Degrades (approved -> false, blocking REQUEST_CHANGES) rather than throwing,
     // so valid new findings still post. activePreviousComments is pre-filtered
     // to unresolved + DonMerge-authored in step 2.
-    const gated = applyApprovalGate(filteredResult, activePreviousComments);
+    const gated = applyApprovalGate(filteredResult, outstandingComments);
     if (gated.overridden) {
       console.log('Approval gated by outstanding threads', {
         outstandingCount: gated.outstandingCount,
@@ -1218,6 +1296,25 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
       (comments) => { expectedComments = comments; },
       new Set(reintroduced.map((issue) => issue.fingerprint))
     );
+
+    // A COMMENT review does not lift an earlier CHANGES_REQUESTED on GitHub.
+    // Once this run is a complete, clean verdict, dismiss DonMerge's stale
+    // change requests so the PR is no longer blocked by them. Requires a
+    // retrigger run: only those fetched prior threads, so only they prove that
+    // no DonMerge thread is still outstanding.
+    if (
+      prData.retrigger &&
+      reviewForPublication.approved &&
+      !gated.overridden &&
+      preparedFiles.coverage.scopeComplete &&
+      missingPolicyFiles.length === 0 &&
+      !reviewForPublication.verificationPending &&
+      !reviewForPublication.qualityFilterPending &&
+      !reviewForPublication.memoryProvenancePending
+    ) {
+      const dismissed = await dismissStaleChangeRequests(owner, repo, prNumber, headSha, githubToken);
+      if (dismissed > 0) console.log('Dismissed stale DonMerge change requests', { dismissed });
+    }
 
     // Fetch published inline comments once. D1 memory needs their GitHub IDs
     // to authenticate replies later (the marker alone is user-forgeable).

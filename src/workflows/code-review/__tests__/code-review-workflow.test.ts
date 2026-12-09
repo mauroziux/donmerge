@@ -300,6 +300,87 @@ describe('publishReview verdict matrix', () => {
     expect(db.batch).toHaveBeenCalledTimes(1);
   });
 
+  describe('resolving addressed threads', () => {
+    const priorThread: PreviousComment = {
+      id: 9,
+      path: 'a.ts',
+      line: 20,
+      body: 'Prior issue',
+      resolved: false,
+      threadId: 'PRRT_9',
+      originalCommitId: 'oldsha',
+      originalLine: 20,
+      side: 'RIGHT',
+    };
+
+    function setupResolutionMock(hunk: string) {
+      const calls: CapturedCall[] = [];
+      mockFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+        const method = init?.method ?? 'GET';
+        calls.push({ url, method, body: init?.body ? JSON.parse(init.body as string) : undefined });
+        if (url.endsWith('/graphql')) {
+          return { ok: true, json: async () => ({ data: { resolveReviewThread: { thread: { isResolved: true } } } }) };
+        }
+        if (url.includes('/compare/oldsha...headsha')) {
+          return { ok: true, json: async () => ({ status: 'ahead', files: [{ filename: 'a.ts', status: 'modified', patch: hunk }] }) };
+        }
+        if (url.includes('/pulls/42/reviews?') && method === 'GET') {
+          return { ok: true, json: async () => [{ id: 500, state: 'CHANGES_REQUESTED', user: { login: 'donmerge[bot]', type: 'Bot' } }] };
+        }
+        if (url.includes('/pulls/42/comments') && method === 'GET') return { ok: true, json: async () => [] };
+        if (url.includes('/repos/owner/repo/pulls/42') && method === 'GET') {
+          return { ok: true, json: async () => ({ body: 'PR description', title: 't', head: { sha: 'headsha' }, base: { ref: 'main', sha: 'basesha' } }) };
+        }
+        return { ok: true, json: async () => ({ id: 1000 }) };
+      });
+      return calls;
+    }
+
+    async function publish(retrigger: boolean, claimed: number[], hunk: string, comments: PreviousComment[] = [priorThread]) {
+      const calls = setupResolutionMock(hunk);
+      const input = llmResult(fullCoverage(), { ...cleanReview(), resolvedComments: claimed });
+      input.preparedFiles.prData.retrigger = retrigger;
+      input.preparedFiles.activePreviousComments = comments;
+      const { stub } = setupProcessorStub([]);
+      await (makeWorkflow() as unknown as { publishReview: (r: unknown, s: unknown) => Promise<void> }).publishReview(input, stub);
+      const review = calls.find((call) => call.url.endsWith('/pulls/42/reviews') && call.method === 'POST')?.body as { event: string };
+      return {
+        calls,
+        event: review?.event,
+        resolvedThread: calls.some((call) => call.url.endsWith('/graphql')),
+        dismissed: calls.filter((call) => call.url.includes('/dismissals')),
+      };
+    }
+
+    it('resolves a claimed thread whose code changed, posts a clean verdict and dismisses stale change requests', async () => {
+      const outcome = await publish(true, [9], '@@ -18,4 +18,6 @@');
+      expect(outcome.resolvedThread).toBe(true);
+      expect(outcome.event).toBe('COMMENT');
+      expect(outcome.dismissed).toHaveLength(1);
+      expect(outcome.dismissed[0].url).toContain('/reviews/500/dismissals');
+    });
+
+    it('keeps withholding approval when the anchored code did not change', async () => {
+      const outcome = await publish(true, [9], '@@ -200,2 +200,3 @@');
+      expect(outcome.resolvedThread).toBe(false);
+      expect(outcome.event).toBe('REQUEST_CHANGES');
+      expect(outcome.dismissed).toHaveLength(0);
+    });
+
+    it('does not resolve a thread the model did not claim', async () => {
+      const outcome = await publish(true, [], '@@ -18,4 +18,6 @@');
+      expect(outcome.resolvedThread).toBe(false);
+      expect(outcome.event).toBe('REQUEST_CHANGES');
+      expect(outcome.dismissed).toHaveLength(0);
+    });
+
+    it('does not dismiss change requests on a run that never checked prior threads', async () => {
+      const outcome = await publish(false, [], '@@ -18,4 +18,6 @@', []);
+      expect(outcome.event).toBe('COMMENT');
+      expect(outcome.dismissed).toHaveLength(0);
+    });
+  });
+
   it.each([
     ['clean review', cleanReview(), true],
     ['standalone blocking summary', blockingReview(), false],

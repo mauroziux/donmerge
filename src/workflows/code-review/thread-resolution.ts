@@ -1,0 +1,84 @@
+/**
+ * Decide which prior DonMerge review threads may be auto-resolved.
+ *
+ * PR #6 removed "absence means fixed" inference: a finding that the model
+ * simply did not repeat is not evidence of a fix. This module re-enables
+ * resolution only with two independent signals:
+ *
+ * 1. The model explicitly listed the comment id in `resolvedComments` after
+ *    being shown the comment and the new diff, and did not raise the same
+ *    finding again in this run.
+ * 2. The code the comment was anchored to actually changed since the comment
+ *    was posted (GitHub compare between the comment's original commit and the
+ *    reviewed head touches lines near the anchor, or the file was removed or
+ *    renamed).
+ *
+ * Anything short of both stays outstanding, and the approval gate keeps
+ * withholding approval for it, exactly as before.
+ */
+
+import type { ChangedFileRanges } from './github-api';
+import { normalizeRuleId, normalizeSymbolName } from './issue-identity';
+import type { PreviousComment, ReviewComment } from './types';
+
+/** Lines around the anchor that a change must touch to count as addressing it. */
+export const RESOLUTION_LINE_WINDOW = 10;
+
+export interface CurrentFindingKeys {
+  fingerprints: ReadonlySet<string>;
+  lineComments: ReadonlyArray<Pick<ReviewComment, 'path' | 'issueKey' | 'ruleId' | 'symbolName'>>;
+}
+
+/** True when the current run raised the same finding again. */
+export function isReraised(comment: PreviousComment, current: CurrentFindingKeys): boolean {
+  if (comment.fingerprint && current.fingerprints.has(comment.fingerprint)) return true;
+  const previousRule = comment.ruleId ? normalizeRuleId(comment.ruleId) : undefined;
+  const previousSymbol = comment.symbolName ? normalizeSymbolName(comment.symbolName) : undefined;
+  return current.lineComments.some((line) => {
+    if (line.path !== comment.path) return false;
+    if (comment.issueKey && line.issueKey === comment.issueKey) return true;
+    return Boolean(
+      previousRule &&
+      line.ruleId &&
+      normalizeRuleId(line.ruleId) === previousRule &&
+      (normalizeSymbolName(line.symbolName) ?? '') === (previousSymbol ?? '')
+    );
+  });
+}
+
+/**
+ * Signal 1: unresolved DonMerge comments the model claims are fixed, that
+ * carry what resolution needs, and that were not raised again.
+ */
+export function selectClaimedResolutions(
+  previous: PreviousComment[],
+  claimedIds: readonly number[] | undefined,
+  current: CurrentFindingKeys
+): PreviousComment[] {
+  if (!claimedIds?.length) return [];
+  const claimed = new Set(claimedIds.filter((id) => Number.isInteger(id)));
+  return previous.filter((comment) =>
+    claimed.has(comment.id) &&
+    comment.resolved !== true &&
+    Boolean(comment.threadId) &&
+    Boolean(comment.originalCommitId) &&
+    comment.side !== 'LEFT' &&
+    !isReraised(comment, current)
+  );
+}
+
+/** Signal 2: the anchored code changed between the comment's commit and head. */
+export function anchorChanged(
+  comment: PreviousComment,
+  changed: ReadonlyMap<string, ChangedFileRanges>,
+  window = RESOLUTION_LINE_WINDOW
+): boolean {
+  const file = changed.get(comment.path);
+  if (!file) return false;
+  if (file.status === 'removed' || file.status === 'renamed') return true;
+  const anchor = comment.originalLine ?? comment.line;
+  if (!file.oldRanges || typeof anchor !== 'number' || anchor <= 0) return false;
+  const low = anchor - window;
+  const high = anchor + window;
+  return file.oldRanges.some(([start, end]) => start <= high && end >= low);
+}

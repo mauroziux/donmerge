@@ -297,10 +297,30 @@ export function normalizeReviewResult(
     lineComments: finalLineComments,
     criticalIssues,
     suggestions: Array.isArray(result.suggestions) ? result.suggestions : [],
-    resolvedComments: [],
+    resolvedComments: normalizeResolvedCommentIds(result.resolvedComments, previousComments),
     fileSummaries: Array.isArray(result.fileSummaries) ? result.fileSummaries : [],
     qualityFilterPending: qualityFilterPending || undefined,
   };
+}
+
+/**
+ * Keep only the model's resolution claims that name an unresolved previous
+ * DonMerge comment shown to it. A claim is not proof of a fix by itself: the
+ * publish step additionally requires that the anchored code changed and that
+ * the finding was not raised again before resolving any thread.
+ */
+export function normalizeResolvedCommentIds(
+  claimed: unknown,
+  previousComments: PreviousComment[] | undefined
+): number[] {
+  if (!Array.isArray(claimed) || !previousComments?.length) return [];
+  const eligible = new Set(previousComments.filter((comment) => !comment.resolved).map((comment) => comment.id));
+  const ids = new Set<number>();
+  for (const value of claimed) {
+    const id = typeof value === 'string' && /^\d+$/.test(value.trim()) ? Number(value) : value;
+    if (typeof id === 'number' && Number.isSafeInteger(id) && eligible.has(id)) ids.add(id);
+  }
+  return [...ids];
 }
 
 /**

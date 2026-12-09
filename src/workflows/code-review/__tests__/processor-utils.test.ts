@@ -439,6 +439,22 @@ describe('normalizeReviewResult', () => {
     expect(normalized.resolvedComments).toEqual([]);
     expect(normalized.fileSummaries).toEqual([]);
   });
+
+  it('keeps resolution claims only for unresolved previous comments', () => {
+    const result = {
+      summary: 'Good',
+      approved: true,
+      lineComments: [],
+      criticalIssues: [],
+      suggestions: [],
+      resolvedComments: [1, 2, 3, 1, 4.5],
+    } as unknown as ReviewResult;
+    const previous = [
+      { id: 1, path: 'a.ts', line: 1, body: 'x', resolved: false },
+      { id: 2, path: 'a.ts', line: 2, body: 'y', resolved: true },
+    ];
+    expect(normalizeReviewResult(result, previous).resolvedComments).toEqual([1]);
+  });
 });
 
 // ─── line comment quality gate / blocking semantics ──────────────────

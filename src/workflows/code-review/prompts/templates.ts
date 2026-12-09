@@ -134,7 +134,9 @@ Focus your review based on this instruction.`;
  */
 export const PREVIOUS_COMMENTS_HEADER = `🔄 PREVIOUS COMMENTS TO CHECK:
 You previously left these comments. Check if they have been addressed in the new diff.
-If an issue is FIXED, include its ID in the "resolvedComments" array.`;
+If an issue is FIXED, include its ID in the "resolvedComments" array.
+Only list an ID when the new diff changes the flagged code and the problem is actually gone; if it persists, raise it again instead.
+DonMerge resolves a listed thread only when its anchored code changed, so never list an ID just because you did not repeat it.`;
 
 /**
  * Header for .donmerge skills context section.
