@@ -31,6 +31,18 @@ export function countOutstandingDonmergeThreads(comments: PreviousComment[]): nu
   return comments.filter((c) => c.resolved !== true).length;
 }
 
+/**
+ * Whether an open DonMerge thread should keep approval withheld. Only threads
+ * DonMerge itself labelled non-blocking (🟡 Suggestion / 🟢 low / "This is
+ * non-blocking") are exempt; anything else, including a body we cannot
+ * classify, still blocks (fail-closed).
+ */
+export function isBlockingThread(comment: PreviousComment): boolean {
+  const body = comment.body.replace(/<!--[\s\S]*?-->/g, '').trim();
+  if (/🔴|\*\*(?:Critical\s+)?Issue:\*\*/i.test(body)) return true;
+  return !/^(?:🟡|🟢|🔵)|\*\*(?:Suggestion|Nit|Low)\b[^*]*:\*\*|\bthis is non-blocking\b/i.test(body);
+}
+
 export interface ApprovalGateResult {
   /** The review, with approved possibly downgraded to false. */
   review: ReviewResult;
@@ -61,7 +73,9 @@ export function applyApprovalGate(
     return { review, outstandingCount: 0, overridden: false, reason: '' };
   }
 
-  const outstanding = countOutstandingDonmergeThreads(activePreviousComments);
+  // Open non-blocking suggestion threads stay visible on the PR but do not
+  // turn a clean review into REQUEST_CHANGES.
+  const outstanding = countOutstandingDonmergeThreads(activePreviousComments.filter(isBlockingThread));
   if (outstanding === 0) {
     return { review, outstandingCount: 0, overridden: false, reason: '' };
   }
