@@ -20,6 +20,10 @@ import {
   fetchRepoContext,
   fetchRepoFile,
   resolveFixedComments,
+  parseOldSideRanges,
+  parseNewSideRanges,
+  fetchChangedRangesSince,
+  dismissStaleChangeRequests,
 } from '../github-api';
 import type { CoverageManifest } from '../review-coverage';
 
@@ -67,19 +71,181 @@ it('loads review policy from base and project metadata from head', async () => {
   expect(context.readme).toBe('README.md at head');
 });
 
-describe('fixed reply reservations', () => {
-  it('never reposts after an ambiguous transport failure', async () => {
-    mockFetch.mockRejectedValue(new Error('response lost'));
+describe('resolveFixedComments', () => {
+  const comment = { id: 21, path: 'a.ts', line: 1, body: 'issue', resolved: false, threadId: 'PRRT_1' };
+  const resolvedThread = () => jsonResponse({ data: { resolveReviewThread: { thread: { isResolved: true } } } });
+
+  it('resolves the thread via GraphQL and replies once with the head commit', async () => {
+    mockFetch.mockImplementation(async (url: string) =>
+      url.endsWith('/graphql') ? resolvedThread() : jsonResponse({ id: 99 })
+    );
+    const resolved = await resolveFixedComments('owner', 'repo', 9, [comment], 'abcdef1234', 'token', async () => true);
+    expect([...resolved]).toEqual([21]);
+    const [mutationUrl, mutationInit] = mockFetch.mock.calls[0];
+    expect(mutationUrl).toBe('https://api.github.com/graphql');
+    expect(JSON.parse(mutationInit.body).variables).toEqual({ threadId: 'PRRT_1' });
+    const [replyUrl, replyInit] = mockFetch.mock.calls[1];
+    expect(replyUrl).toContain('/pulls/9/comments');
+    expect(JSON.parse(replyInit.body)).toMatchObject({ in_reply_to: 21 });
+    expect(JSON.parse(replyInit.body).body).toContain('abcdef1');
+  });
+
+  it('does not report or acknowledge a thread GitHub did not resolve', async () => {
+    mockFetch.mockResolvedValue(jsonResponse({ errors: [{ message: 'forbidden' }] }));
+    const resolved = await resolveFixedComments('owner', 'repo', 9, [comment], 'head', 'token');
+    expect(resolved.size).toBe(0);
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('skips comments without a thread id or already resolved', async () => {
+    const resolved = await resolveFixedComments('owner', 'repo', 9, [
+      { ...comment, threadId: undefined },
+      { ...comment, id: 22, resolved: true },
+    ], 'head', 'token');
+    expect(resolved.size).toBe(0);
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  it('never reposts the acknowledgement after an ambiguous transport failure', async () => {
+    mockFetch.mockImplementation(async (url: string) => {
+      if (url.endsWith('/graphql')) return resolvedThread();
+      throw new Error('response lost');
+    });
     const reserved = new Set<number>();
     const reserve = async (id: number) => {
       if (reserved.has(id)) return false;
       reserved.add(id);
       return true;
     };
-    const comments = [{ id: 21, path: 'a.ts', line: 1, body: 'issue', resolved: false }];
-    await resolveFixedComments('owner', 'repo', 9, comments, 'token', reserve);
-    await resolveFixedComments('owner', 'repo', 9, comments, 'token', reserve);
+    await resolveFixedComments('owner', 'repo', 9, [comment], 'head', 'token', reserve);
+    await resolveFixedComments('owner', 'repo', 9, [comment], 'head', 'token', reserve);
+    const replies = mockFetch.mock.calls.filter(([url]) => String(url).includes('/comments'));
+    expect(replies).toHaveLength(1);
+  });
+
+  it('still reports a resolved thread when the reply reservation throws', async () => {
+    mockFetch.mockResolvedValue(resolvedThread());
+    const resolved = await resolveFixedComments('owner', 'repo', 9, [comment], 'head', 'token', async () => {
+      throw new Error('DO unavailable');
+    });
+    expect(resolved.has(21)).toBe(true);
+  });
+
+  it('does not reply again when a prior acknowledgement exists', async () => {
+    mockFetch.mockResolvedValue(resolvedThread());
+    await resolveFixedComments('owner', 'repo', 9, [{ ...comment, resolutionReplyId: 5 }], 'head', 'token', async () => true);
     expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('resolves but does not reply without a reservation', async () => {
+    mockFetch.mockResolvedValue(resolvedThread());
+    const resolved = await resolveFixedComments('owner', 'repo', 9, [comment], 'head', 'token');
+    expect(resolved.has(21)).toBe(true);
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('parseOldSideRanges', () => {
+  it('collects deleted lines and insertion points, not context', () => {
+    const patch = [
+      '@@ -10,5 +10,5 @@ fn',
+      ' a', // 10
+      ' b', // 11
+      '-c', // 12
+      '+C',
+      ' d', // 13
+      ' e', // 14
+      '@@ -40,3 +40,4 @@',
+      ' x', // 40
+      '+inserted', // before 41
+      ' y', // 41
+      ' z', // 42
+      '@@ -60,0 +61,2 @@',
+      '+p',
+      '+q',
+      '\\ No newline at end of file',
+    ].join('\n');
+    expect(parseOldSideRanges(patch)).toEqual([[12, 12], [41, 41], [61, 61]]);
+  });
+});
+
+describe('parseNewSideRanges', () => {
+  it('collects added lines and deletion points, not context', () => {
+    const patch = ['@@ -10,4 +10,4 @@', ' a', '-b', '+B', ' c', '@@ -40,3 +40,2 @@', ' x', '-gone', ' y'].join('\n');
+    // 11 replaced; deletion of `gone` sits before new line 41.
+    expect(parseNewSideRanges(patch)).toEqual([[11, 11], [41, 41]]);
+  });
+});
+
+describe('fetchChangedRangesSince', () => {
+  it('keys files by current and previous name', async () => {
+    mockFetch.mockResolvedValueOnce(jsonResponse({
+      status: 'ahead',
+      files: [
+        { filename: 'a.ts', status: 'modified', patch: '@@ -5,2 +5,3 @@\n x\n-y\n+Y\n+Z' },
+        { filename: 'new.ts', previous_filename: 'old.ts', status: 'renamed' },
+      ],
+    }));
+    const changed = await fetchChangedRangesSince('owner', 'repo', 'from', 'head', 'token');
+    expect(changed?.get('a.ts')).toEqual({ status: 'modified', filename: 'a.ts', oldRanges: [[6, 6]] });
+    expect(changed?.get('old.ts')).toMatchObject({ status: 'renamed', filename: 'new.ts' });
+    expect(changed?.get('new.ts')?.oldRanges).toBeNull();
+  });
+
+  it.each([
+    ['diverged history', { status: 'diverged', files: [] }],
+    ['file cap', { status: 'ahead', files: Array.from({ length: 300 }, (_, i) => ({ filename: `f${i}`, status: 'modified' })) }],
+  ])('treats %s as no evidence', async (_name, response) => {
+    mockFetch.mockResolvedValueOnce(jsonResponse(response));
+    expect(await fetchChangedRangesSince('owner', 'repo', 'from', 'head', 'token')).toBeNull();
+  });
+
+  it('treats API errors as no evidence', async () => {
+    mockFetch.mockRejectedValueOnce(new Error('boom'));
+    expect(await fetchChangedRangesSince('owner', 'repo', 'from', 'head', 'token')).toBeNull();
+  });
+});
+
+describe('dismissStaleChangeRequests', () => {
+  it('dismisses only DonMerge CHANGES_REQUESTED reviews', async () => {
+    mockFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/pulls/9')) return jsonResponse({ head: { sha: 'abcdef1234' } });
+      if ((init?.method ?? 'GET') === 'GET') {
+        return jsonResponse([
+          { id: 1, state: 'CHANGES_REQUESTED', user: { login: 'donmerge[bot]', type: 'Bot' } },
+          { id: 2, state: 'COMMENTED', user: { login: 'donmerge[bot]', type: 'Bot' } },
+          { id: 3, state: 'CHANGES_REQUESTED', user: { login: 'alice', type: 'User' } },
+          { id: 4, state: 'CHANGES_REQUESTED', user: { login: 'other[bot]', type: 'Bot' } },
+        ]);
+      }
+      return jsonResponse({});
+    });
+    expect(await dismissStaleChangeRequests('owner', 'repo', 9, 'abcdef1234', 'token')).toBe(1);
+    const puts = mockFetch.mock.calls.filter(([, init]) => init?.method === 'PUT');
+    expect(puts).toHaveLength(1);
+    expect(puts[0][0]).toContain('/pulls/9/reviews/1/dismissals');
+    expect(JSON.parse(puts[0][1].body)).toMatchObject({ event: 'DISMISS' });
+  });
+
+  it('is best-effort when a dismissal is refused', async () => {
+    mockFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/pulls/9')) return jsonResponse({ head: { sha: 'head' } });
+      if ((init?.method ?? 'GET') === 'GET') {
+        return jsonResponse([{ id: 1, state: 'CHANGES_REQUESTED', user: { login: 'donmerge[bot]', type: 'Bot' } }]);
+      }
+      return { ok: false, status: 403, text: async () => 'forbidden' };
+    });
+    expect(await dismissStaleChangeRequests('owner', 'repo', 9, 'head', 'token')).toBe(0);
+  });
+
+  it('dismisses nothing when the PR head moved past the reviewed commit', async () => {
+    mockFetch.mockImplementation(async (url: string) =>
+      url.endsWith('/pulls/9')
+        ? jsonResponse({ head: { sha: 'newer' } })
+        : jsonResponse([{ id: 1, state: 'CHANGES_REQUESTED', user: { login: 'donmerge[bot]', type: 'Bot' } }])
+    );
+    expect(await dismissStaleChangeRequests('owner', 'repo', 9, 'head', 'token')).toBe(0);
+    expect(mockFetch.mock.calls.some(([, init]) => init?.method === 'PUT')).toBe(false);
   });
 });
 

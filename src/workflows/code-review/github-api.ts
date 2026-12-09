@@ -1152,14 +1152,22 @@ export function formatDroppedCommentsNote(dropped: DroppedComment[]): string {
 interface ReviewThreadPage {
   errors?: unknown[];
   data?: { repository?: { pullRequest?: { reviewThreads?: {
-    nodes: Array<{ isResolved: boolean; comments: { nodes: Array<{ databaseId: number | null }> } }>;
+    nodes: Array<{ id?: string; isResolved: boolean; comments: { nodes: Array<{ databaseId: number | null }> } }>;
     pageInfo: { hasNextPage: boolean; endCursor: string | null };
   } } } };
 }
 
+interface ReviewThreadStates {
+  /** Root comment ids whose thread is resolved on GitHub. */
+  resolved: Set<number>;
+  /** Root comment id -> review thread node id. */
+  threadIds: Map<number, string>;
+}
+
 /** Read actual GitHub thread state; never treat a reply as proof of resolution. */
-async function fetchResolvedReviewCommentIds(owner: string, repo: string, prNumber: number, token: string): Promise<Set<number>> {
+async function fetchReviewThreadStates(owner: string, repo: string, prNumber: number, token: string): Promise<ReviewThreadStates> {
   const resolved = new Set<number>();
+  const threadIds = new Map<number, string>();
   const seenCursors = new Set<string>();
   let cursor: string | null = null;
   do {
@@ -1167,7 +1175,7 @@ async function fetchResolvedReviewCommentIds(owner: string, repo: string, prNumb
       query: `query($owner:String!, $repo:String!, $number:Int!, $cursor:String) {
         repository(owner:$owner, name:$repo) { pullRequest(number:$number) {
           reviewThreads(first:100, after:$cursor) {
-            nodes { isResolved comments(first:1) { nodes { databaseId } } }
+            nodes { id isResolved comments(first:1) { nodes { databaseId } } }
             pageInfo { hasNextPage endCursor }
           }
         } }
@@ -1181,6 +1189,7 @@ async function fetchResolvedReviewCommentIds(owner: string, repo: string, prNumb
     for (const thread of page.nodes) {
       const id = thread.comments?.nodes?.[0]?.databaseId;
       if (thread.isResolved === true && typeof id === 'number') resolved.add(id);
+      if (typeof id === 'number' && typeof thread.id === 'string' && thread.id) threadIds.set(id, thread.id);
     }
     if (page.pageInfo.hasNextPage && (!page.pageInfo.endCursor || seenCursors.has(page.pageInfo.endCursor))) {
       throw new Error('Invalid GitHub review thread cursor');
@@ -1188,7 +1197,7 @@ async function fetchResolvedReviewCommentIds(owner: string, repo: string, prNumb
     cursor = page.pageInfo.hasNextPage ? page.pageInfo.endCursor : null;
     if (cursor) seenCursors.add(cursor);
   } while (cursor);
-  return resolved;
+  return { resolved, threadIds };
 }
 
 /**
@@ -1209,6 +1218,9 @@ export async function fetchPreviousDonMergeComments(
       body: string;
       user: { login: string; type?: string } | null;
       in_reply_to_id?: number;
+      original_commit_id?: string;
+      original_line?: number | null;
+      side?: 'LEFT' | 'RIGHT' | null;
     }> = [];
     let page = 1;
     while (true) {
@@ -1233,9 +1245,10 @@ export async function fetchPreviousDonMergeComments(
 
     const originalComments = donmergeComments.filter((comment) => !comment.in_reply_to_id);
     let resolvedIds = new Set<number>();
+    let threadIds = new Map<number, string>();
     if (originalComments.length > 0) {
       try {
-        resolvedIds = await fetchResolvedReviewCommentIds(owner, repo, prNumber, token);
+        ({ resolved: resolvedIds, threadIds } = await fetchReviewThreadStates(owner, repo, prNumber, token));
       } catch (error) {
         console.warn('Failed to fetch review thread state; keeping threads unresolved', { owner, repo, prNumber });
       }
@@ -1263,6 +1276,10 @@ export async function fetchPreviousDonMergeComments(
           codeSnippet: meta?.codeSnippet,
           resolved: resolvedIds.has(comment.id),
           resolutionReplyId,
+          threadId: threadIds.get(comment.id),
+          originalCommitId: comment.original_commit_id ?? undefined,
+          originalLine: typeof comment.original_line === 'number' ? comment.original_line : undefined,
+          side: comment.side ?? undefined,
         };
       })
     );
@@ -1333,32 +1350,65 @@ function parseCommentMeta(body: string): {
 }
 
 /**
- * Reply to resolved comments acknowledging the fix.
+ * Resolve DonMerge review threads whose finding was verified as addressed.
+ *
+ * Resolution goes through GitHub's `resolveReviewThread` mutation, which is
+ * idempotent, so a replayed step may safely resolve again. The acknowledgement
+ * reply is a non-idempotent POST, so it is reserved first and skipped when a
+ * prior run already left one. Returns the ids of comments whose thread is now
+ * resolved on GitHub; failures are logged and the thread stays outstanding.
  */
 export async function resolveFixedComments(
   owner: string,
   repo: string,
   prNumber: number,
   comments: PreviousComment[],
+  headSha: string,
   token: string,
-  reserveReply: (commentId: number) => Promise<boolean>
-): Promise<void> {
+  reserveReply?: (commentId: number) => Promise<boolean>
+): Promise<Set<number>> {
+  const resolvedIds = new Set<number>();
   for (const comment of comments) {
-    if (comment.resolved) {
+    if (comment.resolved || !comment.threadId) continue;
+
+    try {
+      const response = await githubFetch<{ errors?: unknown[]; data?: { resolveReviewThread?: { thread?: { isResolved?: boolean } } } }>(
+        'https://api.github.com/graphql',
+        token,
+        'POST',
+        {
+          query: `mutation($threadId:ID!) { resolveReviewThread(input:{threadId:$threadId}) { thread { isResolved } } }`,
+          variables: { threadId: comment.threadId },
+        }
+      );
+      if (response.errors?.length || response.data?.resolveReviewThread?.thread?.isResolved !== true) {
+        throw new Error('resolveReviewThread did not resolve the thread');
+      }
+      resolvedIds.add(comment.id);
+    } catch (error) {
+      console.error('Failed to resolve fixed review thread', {
+        owner,
+        repo,
+        commentId: comment.id,
+        error: error instanceof Error ? error.message : error,
+      });
       continue;
     }
 
-    // Reserve before the non-idempotent POST. An ambiguous response must
-    // never cause another POST, even if this sacrifices an optional reply.
-    if (!(await reserveReply(comment.id))) continue;
+    // Optional acknowledgement. Reserve before the non-idempotent POST: an
+    // ambiguous response must never cause another POST.
+    // Without a reservation a replayed step could not tell whether its POST
+    // landed, so the reply is skipped and only the (idempotent) resolve runs.
+    if (comment.resolutionReplyId || !reserveReply) continue;
     try {
+      if (!(await reserveReply(comment.id))) continue;
       await githubFetch(
         `https://api.github.com/repos/${owner}/${repo}/pulls/${prNumber}/comments`,
         token,
         'POST',
         {
           in_reply_to: comment.id,
-          body: `${RESOLVED_REPLY_MARKER} Thanks for addressing this, compadre! 🤠`,
+          body: `${RESOLVED_REPLY_MARKER} Addressed as of \`${headSha.slice(0, 7)}\`, so DonMerge resolved this thread. Gracias, compadre! 🤠`,
         }
       );
     } catch (error) {
@@ -1370,6 +1420,203 @@ export async function resolveFixedComments(
       });
     }
   }
+  return resolvedIds;
+}
+
+/** One changed file between two commits, with its changed lines in old-side numbering. */
+export interface ChangedFileRanges {
+  status: string;
+  /** Current filename (differs from the lookup key for a rename's previous name). */
+  filename: string;
+  /**
+   * Inclusive [start, end] old-side ranges of deleted lines and insertion
+   * points (unchanged context lines excluded); null when GitHub omitted the patch.
+   */
+  oldRanges: Array<[number, number]> | null;
+}
+
+/**
+ * Collect the old-side line numbers a unified diff actually changes: each
+ * deleted line, and for an insertion the old line it is inserted before.
+ * Context lines are ignored so the hunk's surrounding context does not widen
+ * what counts as "changed".
+ */
+export function parseOldSideRanges(patch: string): Array<[number, number]> {
+  const ranges: Array<[number, number]> = [];
+  let oldLine: number | null = null;
+  // Added lines right after deletions replace them; they add no new position.
+  let afterDeletion = false;
+  const mark = (line: number) => {
+    const last = ranges[ranges.length - 1];
+    if (last && line <= last[1] + 1) last[1] = Math.max(last[1], line);
+    else ranges.push([line, line]);
+  };
+  for (const raw of patch.split('\n')) {
+    const header = raw.match(/^@@ -(\d+)(?:,(\d+))? \+\d+(?:,\d+)? @@/);
+    if (header) {
+      // A hunk with an empty old side (count 0) inserts after line `start`.
+      oldLine = header[2] === '0' ? Number(header[1]) + 1 : Number(header[1]);
+      afterDeletion = false;
+      continue;
+    }
+    if (oldLine === null || raw.startsWith('\\')) continue;
+    if (raw.startsWith('-')) {
+      mark(oldLine);
+      oldLine += 1;
+      afterDeletion = true;
+    } else if (raw.startsWith('+')) {
+      if (!afterDeletion) mark(oldLine);
+    } else {
+      oldLine += 1;
+      afterDeletion = false;
+    }
+  }
+  return ranges;
+}
+
+/**
+ * Collect the new-side line numbers a unified diff changes: each added line,
+ * and for a deletion the new line it was removed before. Context is ignored.
+ */
+export function parseNewSideRanges(patch: string): Array<[number, number]> {
+  const ranges: Array<[number, number]> = [];
+  let newLine: number | null = null;
+  let afterAddition = false;
+  const mark = (line: number) => {
+    const last = ranges[ranges.length - 1];
+    if (last && line <= last[1] + 1) last[1] = Math.max(last[1], line);
+    else ranges.push([line, line]);
+  };
+  for (const raw of patch.split('\n')) {
+    const header = raw.match(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/);
+    if (header) {
+      newLine = header[2] === '0' ? Number(header[1]) + 1 : Number(header[1]);
+      afterAddition = false;
+      continue;
+    }
+    if (newLine === null || raw.startsWith('\\')) continue;
+    if (raw.startsWith('+')) {
+      mark(newLine);
+      newLine += 1;
+      afterAddition = true;
+    } else if (raw.startsWith('-')) {
+      if (!afterAddition) mark(newLine);
+    } else {
+      newLine += 1;
+      afterAddition = false;
+    }
+  }
+  return ranges;
+}
+
+/**
+ * Files changed between `fromSha` and `headSha`, keyed by both their current
+ * and previous filename. Returns null when the comparison is unusable (API
+ * error, history rewritten, or GitHub's 300-file cap), so callers treat it as
+ * "no evidence" rather than "unchanged".
+ */
+export async function fetchChangedRangesSince(
+  owner: string,
+  repo: string,
+  fromSha: string,
+  headSha: string,
+  token: string
+): Promise<Map<string, ChangedFileRanges> | null> {
+  try {
+    const compare = await githubFetch<{
+      status?: string;
+      files?: Array<{ filename: string; previous_filename?: string; status: string; patch?: string }>;
+    }>(`https://api.github.com/repos/${owner}/${repo}/compare/${fromSha}...${headSha}`, token);
+    if (compare.status !== 'ahead' && compare.status !== 'identical') {
+      console.warn('Comment commit is not an ancestor of head (rebase or force-push); not auto-resolving', {
+        owner,
+        repo,
+        fromSha,
+        headSha,
+        status: compare.status,
+      });
+      return null;
+    }
+    const files = compare.files ?? [];
+    if (files.length >= 300) return null;
+    const changed = new Map<string, ChangedFileRanges>();
+    for (const file of files) {
+      const entry: ChangedFileRanges = {
+        status: file.status,
+        filename: file.filename,
+        oldRanges: typeof file.patch === 'string' ? parseOldSideRanges(file.patch) : null,
+      };
+      changed.set(file.filename, entry);
+      if (file.previous_filename) changed.set(file.previous_filename, entry);
+    }
+    return changed;
+  } catch (error) {
+    console.warn('Failed to compare commits for thread resolution', { owner, repo, fromSha, headSha, error });
+    return null;
+  }
+}
+
+/**
+ * Dismiss DonMerge's earlier CHANGES_REQUESTED reviews once a later review is
+ * clean. A COMMENT review does not replace an earlier CHANGES_REQUESTED on
+ * GitHub, so without this the PR keeps showing "changes requested" by
+ * DonMerge. Best-effort: branch protection can restrict who may dismiss.
+ */
+export async function dismissStaleChangeRequests(
+  owner: string,
+  repo: string,
+  prNumber: number,
+  headSha: string,
+  token: string
+): Promise<number> {
+  let dismissed = 0;
+  try {
+    // A newer push may have started a run that requests changes on a newer
+    // head; this run's clean verdict only speaks for `headSha`.
+    const pr = await githubFetch<{ head?: { sha?: string } }>(
+      `https://api.github.com/repos/${owner}/${repo}/pulls/${prNumber}`,
+      token
+    );
+    if (pr.head?.sha !== headSha) {
+      console.log('Skipping review dismissal: PR head moved', { owner, repo, prNumber, headSha });
+      return 0;
+    }
+    const reviews: Array<{ id: number; state: string; commit_id?: string; user: { login?: string; type?: string } | null }> = [];
+    for (let page = 1; ; page += 1) {
+      const batch = await githubFetch<typeof reviews>(
+        `https://api.github.com/repos/${owner}/${repo}/pulls/${prNumber}/reviews?per_page=100&page=${page}`,
+        token
+      );
+      reviews.push(...batch);
+      if (batch.length < 100) break;
+    }
+    for (const review of reviews) {
+      if (review.state !== 'CHANGES_REQUESTED' || !isDonmergeBotAuthor(review.user)) continue;
+      try {
+        await githubFetch(
+          `https://api.github.com/repos/${owner}/${repo}/pulls/${prNumber}/reviews/${review.id}/dismissals`,
+          token,
+          'PUT',
+          {
+            message: `Superseded by DonMerge's clean review of ${headSha.slice(0, 7)}.`,
+            event: 'DISMISS',
+          }
+        );
+        dismissed += 1;
+      } catch (error) {
+        console.warn('Failed to dismiss stale DonMerge review', {
+          owner,
+          repo,
+          prNumber,
+          reviewId: review.id,
+          error: error instanceof Error ? error.message : error,
+        });
+      }
+    }
+  } catch (error) {
+    console.warn('Failed to list reviews for dismissal', { owner, repo, prNumber, error });
+  }
+  return dismissed;
 }
 
 /**

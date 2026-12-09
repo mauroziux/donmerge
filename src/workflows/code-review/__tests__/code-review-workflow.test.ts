@@ -300,6 +300,163 @@ describe('publishReview verdict matrix', () => {
     expect(db.batch).toHaveBeenCalledTimes(1);
   });
 
+  describe('resolving addressed threads', () => {
+    const priorThread: PreviousComment = {
+      id: 9,
+      path: 'a.ts',
+      line: 20,
+      body: 'Prior issue',
+      resolved: false,
+      threadId: 'PRRT_9',
+      originalCommitId: 'oldsha',
+      originalLine: 20,
+      side: 'RIGHT',
+    };
+
+    function setupResolutionMock(hunk: string, resolveOk = true, fileStatus = 'modified') {
+      const calls: CapturedCall[] = [];
+      mockFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+        const method = init?.method ?? 'GET';
+        calls.push({ url, method, body: init?.body ? JSON.parse(init.body as string) : undefined });
+        if (url.endsWith('/graphql')) {
+          return resolveOk
+            ? { ok: true, json: async () => ({ data: { resolveReviewThread: { thread: { isResolved: true } } } }) }
+            : { ok: false, status: 403, text: async () => 'Resource not accessible by integration' };
+        }
+        if (url.includes('/compare/oldsha...headsha')) {
+          return { ok: true, json: async () => ({ status: 'ahead', files: [{ filename: 'a.ts', status: fileStatus, ...(fileStatus === 'removed' ? {} : { patch: hunk }) }] }) };
+        }
+        if (url.includes('/pulls/42/reviews?') && method === 'GET') {
+          return { ok: true, json: async () => [{ id: 500, state: 'CHANGES_REQUESTED', user: { login: 'donmerge[bot]', type: 'Bot' } }] };
+        }
+        if (url.includes('/pulls/42/comments') && method === 'GET') return { ok: true, json: async () => [] };
+        if (url.includes('/repos/owner/repo/pulls/42') && method === 'GET') {
+          return { ok: true, json: async () => ({ body: 'PR description', title: 't', head: { sha: 'headsha' }, base: { ref: 'main', sha: 'basesha' } }) };
+        }
+        return { ok: true, json: async () => ({ id: 1000 }) };
+      });
+      return calls;
+    }
+
+    async function publish(
+      retrigger: boolean,
+      claimed: number[],
+      hunk: string,
+      comments: PreviousComment[] = [priorThread],
+      options: {
+        incrementalSince?: string;
+        seedIssues?: TrackedIssue[];
+        resolveOk?: boolean;
+        fileStatus?: string;
+        reviewedFiles?: string[];
+        reviewedPatches?: Array<{ filename: string; patch: string }>;
+        review?: Partial<ReviewResult>;
+      } = {}
+    ) {
+      const calls = setupResolutionMock(hunk, options.resolveOk ?? true, options.fileStatus);
+      const input = llmResult(fullCoverage(), { ...cleanReview(), resolvedComments: claimed, ...options.review });
+      if (options.reviewedFiles) {
+        input.preparedFiles.filePatches = options.reviewedFiles.map((filename) => ({ filename, patch: '@@ -1 +1 @@\n+ok' }));
+      }
+      if (options.reviewedPatches) input.preparedFiles.filePatches = options.reviewedPatches;
+      input.preparedFiles.prData.retrigger = retrigger;
+      input.preparedFiles.activePreviousComments = comments;
+      if (options.incrementalSince) {
+        (input.preparedFiles as WorkflowPreparedFiles & { incrementalSince?: string }).incrementalSince = options.incrementalSince;
+      }
+      const { stub, saved } = setupProcessorStub(options.seedIssues ?? []);
+      await (makeWorkflow() as unknown as { publishReview: (r: unknown, s: unknown) => Promise<void> }).publishReview(input, stub);
+      const review = calls.find((call) => call.url.endsWith('/pulls/42/reviews') && call.method === 'POST')?.body as { event: string };
+      return {
+        calls,
+        event: review?.event,
+        resolvedThread: calls.some((call) => call.url.endsWith('/graphql')),
+        dismissed: calls.filter((call) => call.url.includes('/dismissals')),
+        saved,
+      };
+    }
+
+    it('resolves a claimed thread whose code changed, posts a clean verdict and dismisses stale change requests', async () => {
+      const outcome = await publish(true, [9], '@@ -18,4 +18,5 @@\n a\n b\n-c\n+C\n+D\n d');
+      expect(outcome.resolvedThread).toBe(true);
+      expect(outcome.event).toBe('COMMENT');
+      expect(outcome.dismissed).toHaveLength(1);
+      expect(outcome.dismissed[0].url).toContain('/reviews/500/dismissals');
+    });
+
+    it('keeps withholding approval when the anchored code did not change', async () => {
+      const outcome = await publish(true, [9], '@@ -200,2 +200,3 @@');
+      expect(outcome.resolvedThread).toBe(false);
+      expect(outcome.event).toBe('REQUEST_CHANGES');
+      expect(outcome.dismissed).toHaveLength(0);
+    });
+
+    it('does not resolve a thread the model did not claim', async () => {
+      const outcome = await publish(true, [], '@@ -18,4 +18,5 @@\n a\n b\n-c\n+C\n+D\n d');
+      expect(outcome.resolvedThread).toBe(false);
+      expect(outcome.event).toBe('REQUEST_CHANGES');
+      expect(outcome.dismissed).toHaveLength(0);
+    });
+
+    it('marks the tracked issue behind a resolved thread as fixed', async () => {
+      const issue = createTrackedIssue({ filePath: 'a.ts', status: 'open', githubCommentId: 9 });
+      const outcome = await publish(true, [9], '@@ -18,4 +18,5 @@\n a\n b\n-c\n+C\n+D\n d', [priorThread], { seedIssues: [issue] });
+      expect(outcome.resolvedThread).toBe(true);
+      expect(outcome.saved.at(-1)?.find((saved) => saved.id === issue.id)?.status).toBe('fixed');
+    });
+
+    it('resolves but does not dismiss change requests on an incremental run', async () => {
+      const outcome = await publish(true, [9], '@@ -18,4 +18,5 @@\n a\n b\n-c\n+C\n+D\n d', [priorThread], {
+        incrementalSince: 'prev',
+        reviewedPatches: [{ filename: 'a.ts', patch: '@@ -19,2 +19,2 @@\n x\n-c\n+C' }],
+      });
+      expect(outcome.resolvedThread).toBe(true);
+      expect(outcome.event).toBe('COMMENT');
+      expect(outcome.dismissed).toHaveLength(0);
+    });
+
+    it('does not resolve on an incremental run whose own diff is far from the anchor', async () => {
+      const outcome = await publish(true, [9], '@@ -18,4 +18,5 @@\n a\n b\n-c\n+C\n+D\n d', [priorThread], {
+        incrementalSince: 'prev',
+        reviewedPatches: [{ filename: 'a.ts', patch: '@@ -300,2 +300,2 @@\n x\n-c\n+C' }],
+      });
+      expect(outcome.resolvedThread).toBe(false);
+      expect(outcome.event).toBe('REQUEST_CHANGES');
+    });
+
+    it('resolves a thread on a file the PR deleted even though it is no longer reviewed', async () => {
+      const outcome = await publish(true, [9], '', [priorThread], { reviewedFiles: ['other.ts'], fileStatus: 'removed' });
+      expect(outcome.resolvedThread).toBe(true);
+      expect(outcome.event).toBe('COMMENT');
+    });
+
+    const fixHunk = '@@ -18,4 +18,5 @@\n a\n b\n-c\n+C\n+D\n d';
+
+    it('keeps withholding approval when GitHub refuses to resolve the thread', async () => {
+      const outcome = await publish(true, [9], fixHunk, [priorThread], { resolveOk: false });
+      expect(outcome.resolvedThread).toBe(true);
+      expect(outcome.event).toBe('REQUEST_CHANGES');
+      expect(outcome.dismissed).toHaveLength(0);
+    });
+
+    it('does not resolve a thread in a file this run did not review', async () => {
+      const outcome = await publish(true, [9], fixHunk, [priorThread], { reviewedFiles: ['other.ts'] });
+      expect(outcome.resolvedThread).toBe(false);
+      expect(outcome.event).toBe('REQUEST_CHANGES');
+    });
+
+    it('does not resolve anything while a finding is withheld by verification', async () => {
+      const outcome = await publish(true, [9], fixHunk, [priorThread], { review: { verificationPending: true } });
+      expect(outcome.resolvedThread).toBe(false);
+    });
+
+    it('does not dismiss change requests on a run that never checked prior threads', async () => {
+      const outcome = await publish(false, [], '@@ -18,4 +18,5 @@\n a\n b\n-c\n+C\n+D\n d', []);
+      expect(outcome.event).toBe('COMMENT');
+      expect(outcome.dismissed).toHaveLength(0);
+    });
+  });
+
   it.each([
     ['clean review', cleanReview(), true],
     ['standalone blocking summary', blockingReview(), false],

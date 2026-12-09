@@ -156,6 +156,7 @@ sequenceDiagram
         WF->>WF: Build current issues + match to stored
         WF->>WF: Transition observed issues (new/open/reintroduced)
         Note over WF: Absence alone does not establish a fix
+        WF->>GA: Resolve threads the model claimed fixed AND whose anchored code changed
         WF->>DO: saveTrackedIssuesRpc(updated issues)
         WF->>GA: Filter comments (only new + reintroduced)
         WF->>GA: Publish review (summary + line comments)
@@ -354,7 +355,7 @@ Step 4 (publish) applies a series of mechanical guards before posting a review, 
 2. **Degenerate body guard** (`review-body-guard.ts`): placeholder/empty LLM summaries are replaced with a safe fallback before publishing.
 3. **Empty-submission skip**: a non-approving review with no body and no comments is skipped (GitHub 422s an empty `COMMENT`). Empty `APPROVE` is still posted.
 4. **Transient 422 retry** (`github-retry.ts`): GitHub's transient "internal error" 422 is retried with bounded backoff; validation 422s fail fast.
-5. **Outstanding-threads approval gate** (`approval-gate.ts`): `approved` is forced to `false` if any prior DonMerge-originated thread is unresolved, so a PR is never approved while known issues remain open.
+5. **Outstanding-threads approval gate** (`approval-gate.ts`): `approved` is forced to `false` if any prior DonMerge-originated thread is unresolved, so a PR is never approved while known issues remain open. Before the gate runs, threads are auto-resolved (`thread-resolution.ts`, GraphQL `resolveReviewThread`) only when the model lists them in `resolvedComments`, does not raise the same finding again, and the compare from the comment's original commit to head changes lines (deletions or insertion points, not context) within ±10 of the anchor, or removes the file. The file must be in this run's reviewed set (or removed), on incremental runs the incremental diff itself must change lines near the comment's current line, and no finding may be withheld by verification or the quality filter. Threads are resolved before the verdict, the gate ignores only threads GitHub confirms resolved, and their tracked issues move to `fixed`. After a complete, clean, non-incremental retrigger review on the current head, DonMerge dismisses its own earlier `CHANGES_REQUESTED` reviews, because a `COMMENT` review does not lift them on GitHub.
 6. **Reviewed-SHA metadata**: every review body carries a `<!-- DONMERGE_REVIEW: {headSha, baseRef, reviewedAt} -->` marker so staleness is visible after a push.
 7. **Patch cache**: PR file patches thread from step 2 to step 4, avoiding a redundant `listFiles` call.
 
