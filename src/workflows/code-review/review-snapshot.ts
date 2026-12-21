@@ -21,6 +21,8 @@ export const PR_FILES_MAX_PAGES = Math.ceil(GITHUB_PR_FILES_HARD_CAP / PR_FILES_
 export interface PrFileEntry {
   filename: string;
   patch?: string;
+  previous_filename?: string;
+  status?: string;
 }
 
 export interface PrFilesDiscovery {

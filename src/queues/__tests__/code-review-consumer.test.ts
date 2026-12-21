@@ -27,6 +27,11 @@ vi.mock('../../workflows/code-review/github-auth', () => ({
   resolveGitHubToken: vi.fn(),
 }));
 
+vi.mock('../../workflows/code-review/risk-labels', () => ({
+  withdrawRiskVerdict: vi.fn(),
+}));
+
+import { withdrawRiskVerdict } from '../../workflows/code-review/risk-labels';
 import { handleCodeReviewQueue } from '../code-review-consumer';
 import { processGitHubCodeReviewWebhook } from '../../workflows/code-review/webhook';
 import { fetchPrHeadSha } from '../../workflows/code-review/github-api';
@@ -73,6 +78,14 @@ beforeEach(() => {
 });
 
 describe('handleCodeReviewQueue', () => {
+  it('only withdraws the risk verdict for a withdrawRiskOnly message', async () => {
+    const msg = makeMessage({ ...baseContext, headSha: 'sha', triggerAction: 'synchronize', withdrawRiskOnly: true });
+    await handleCodeReviewQueue(makeBatch([msg]) as never, baseEnv);
+    expect(withdrawRiskVerdict).toHaveBeenCalledWith(expect.objectContaining({ prNumber: 42, headSha: 'sha' }));
+    expect(mockedProcess).not.toHaveBeenCalled();
+    expect(msg.ack).toHaveBeenCalledTimes(1);
+  });
+
   it('acks a message when processGitHubCodeReviewWebhook succeeds', async () => {
     mockedProcess.mockResolvedValue(undefined);
     const ack = vi.fn();

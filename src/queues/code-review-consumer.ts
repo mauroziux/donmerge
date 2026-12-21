@@ -19,6 +19,7 @@ import { processGitHubCodeReviewWebhook } from '../workflows/code-review/webhook
 import { buildReviewWorkflowInstanceId } from '../workflows/code-review/workflow-id';
 import { fetchPrHeadSha } from '../workflows/code-review/github-api';
 import { resolveGitHubToken } from '../workflows/code-review/github-auth';
+import { withdrawRiskVerdict } from '../workflows/code-review/risk-labels';
 import { isDebounceEnabled } from './push-debounce';
 
 /**
@@ -49,6 +50,22 @@ export async function handleCodeReviewQueue(
   env: EnvWithQueue
 ): Promise<void> {
   for (const msg of batch.messages) {
+    if (msg.body?.withdrawRiskOnly) {
+      try {
+        const { owner, repo, prNumber, headSha = '', installationId } = msg.body;
+        const token = await resolveGitHubToken(env, installationId);
+        await withdrawRiskVerdict({ owner, repo, prNumber, headSha, token });
+        msg.ack();
+      } catch (error) {
+        console.error('code-review-jobs: could not withdraw risk verdict — retrying', {
+          messageId: msg.id,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        msg.retry({ delaySeconds: 30 });
+      }
+      continue;
+    }
+
     // Push-debounce supersession (cost control): a delayed synchronize message
     // only runs if it is STILL the PR's head — a newer push supersedes it (and
     // that newer push carries its own, also-debounced delivery). A head check

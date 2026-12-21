@@ -179,6 +179,22 @@ function getPostGithubWebhookHandler(): (c: unknown) => Promise<unknown> {
 }
 
 describe('POST /webhook/github — producer path (regression: waitUntil → queue)', () => {
+  it('withdraws the risk verdict right away on a debounced push, only for labelled repos', async () => {
+    const context = { ...validContext, retrigger: true, triggerAction: 'synchronize', headSha: 'sha' };
+    mockedValidate.mockResolvedValue({ shouldProcess: true, status: 202, body: { ok: true }, context });
+
+    const labelled = makeContext({ env: { DONMERGE_RISK_LABEL_REPOS: 'tableoltd/rms' } });
+    await getPostGithubWebhookHandler()(labelled.c);
+    expect(labelled.queueSend.mock.calls).toEqual([
+      [{ ...context, withdrawRiskOnly: true }],
+      [context, { delaySeconds: 600 }],
+    ]);
+
+    const other = makeContext();
+    await getPostGithubWebhookHandler()(other.c);
+    expect(other.queueSend).toHaveBeenCalledTimes(1);
+  });
+
   it('enqueues to CODE_REVIEW_QUEUE and returns 202 when validation passes', async () => {
     // Simulate a passing validation that yields a processable context.
     mockedValidate.mockResolvedValue({

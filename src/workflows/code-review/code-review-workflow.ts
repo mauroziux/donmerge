@@ -94,6 +94,15 @@ import { mergeSecondPass, verifyReviewResult } from './finding-verifier';
 import { getReviewState, recordReviewState } from './review-state';
 import { isTrivialChangeSet } from './trivial-pr';
 import {
+  assessPathRisk,
+  autoApproveEnabled,
+  decideMergeRisk,
+  formatMergeRisk,
+  riskLabelsEnabled,
+  type PathRisk,
+} from './merge-risk';
+import { applyRiskLabel, withdrawRiskVerdict } from './risk-labels';
+import {
   DEFAULT_DIFF_CHAR_BUDGET,
   buildCoverageManifest,
   planReviewFiles,
@@ -200,11 +209,18 @@ interface PreparedFiles {
   noChangesSinceReview?: boolean;
   /** Set on incremental re-reviews: diff covers commits since this SHA. */
   incrementalSince?: string;
+  /** Path half of the merge-risk verdict; absent when labels are off. */
+  pathRisk?: PathRisk;
 }
 
 interface LlmReviewResult {
   preparedFiles: PreparedFiles;
   result: ReviewResult;
+}
+
+function riskTarget(prData: PrData) {
+  const { owner, repo, prNumber, headSha, githubToken } = prData;
+  return { owner, repo, prNumber, headSha, token: githubToken };
 }
 
 // ── Env type for the workflow ────────────────────────────────────────────────
@@ -249,6 +265,13 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
         throw new Error('Failed to fetch PR data');
       }
       const activePrData = prData;
+      const labelRisk = riskLabelsEnabled(this.env, params.owner, params.repo);
+
+      // What an earlier run vouched for no longer holds. A focused question
+      // reviews a subset, so it leaves the whole-PR verdict alone.
+      if (labelRisk && !activePrData.focusFiles?.length) {
+        await step.do('withdraw-risk-verdict', () => withdrawRiskVerdict(riskTarget(activePrData)));
+      }
 
       // Skipped (wrong base) or guarded (contaminated diff): no LLM review.
       // Previously the wrong-base skip still burned a full LLM pass before the
@@ -264,6 +287,8 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
           activePrData.baseBranch,
           activePrData.githubToken
         );
+        // checkRunId 0 = base branch not reviewed for this repo: not ours to label.
+        if (labelRisk && activePrData.checkRunId) await applyRiskLabel(riskTarget(activePrData), 'human');
         await (processorStub as any).updateFromWorkflow({
           state: 'complete',
           completedAt: new Date().toISOString(),
@@ -306,6 +331,8 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
           const missing = (preparedFiles.donmerge?.skillErrors ?? []).map(([path]) => path);
           await completeCheckRunNeutral(owner, repo, checkRunId, title, summary,
             missing.length ? `${text}\n\n${formatMissingPolicyFiles(missing)}` : text, githubToken);
+          // Low-risk candidates never take this shortcut (see prepareFiles).
+          if (labelRisk) await applyRiskLabel(riskTarget(activePrData), 'human');
         });
         await (processorStub as any).updateFromWorkflow({
           state: 'complete',
@@ -414,8 +441,9 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
       }
 
       // Update DO status
+      let ownedRun = false;
       try {
-        await (processorStub as any).updateFromWorkflow({
+        ownedRun = await (processorStub as any).updateFromWorkflow({
           state: 'failed',
           error: `[${code}] ${detail}`,
           completedAt: new Date().toISOString(),
@@ -424,6 +452,13 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
         });
       } catch (updateError) {
         console.error('Failed to update DO status on workflow error', { error: updateError });
+      }
+
+      // No verdict was reached, so a person has to look. A superseded run
+      // leaves the label to its successor.
+      if (ownedRun === true && prData && !prData.focusFiles?.length && code !== ErrorCode.PR_CHANGED &&
+          riskLabelsEnabled(this.env, prData.owner, prData.repo)) {
+        await applyRiskLabel(riskTarget(prData), 'human');
       }
 
       // Re-throw so the Workflows platform marks the instance as failed
@@ -647,11 +682,20 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
       throw new Error(`[POLICY_UNAVAILABLE] ${reason}`);
     }
 
+    // Judged on the FULL file list, never the incremental or focused subset. A
+    // low-risk candidate is about to go without a human, so it gets a complete
+    // review: no trivial skip, no policy excludes, no incremental shortcut.
+    const pathRisk = riskLabelsEnabled(this.env, owner, repo)
+      ? assessPathRisk(discovery.files, config?.risk, config?.skills?.map((skill) => skill.path))
+      : undefined;
+    const lowRiskCandidate = pathRisk?.eligible === true;
+
     // ── Cost control: trivial change sets ──────────────────────────────────
     // Docs/lockfile-only PRs get no LLM pass. Explicit human requests
     // (comment/focus/instruction/Push API) always review.
     if (
       this.env.DONMERGE_SKIP_TRIVIAL !== 'false' &&
+      !lowRiskCandidate &&
       !prData.explicitRequest &&
       !discovery.files.some(file =>
         ['AGENTS.md', 'CLAUDE.md', '.cursorrules', 'CONTRIBUTING.md', 'DEVELOPMENT.md', '.donmerge'].includes(file.filename) ||
@@ -697,6 +741,7 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
     if (
       prData.retrigger &&
       !prData.explicitRequest &&
+      !lowRiskCandidate &&
       !donmergeResolved?.skillsErrors.size &&
       this.env.DONMERGE_INCREMENTAL_REVIEW !== 'false' &&
       this.env.DB
@@ -783,7 +828,7 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
       isExcluded: (path) => {
         const excludePatterns = donmergeResolved?.config.exclude ?? [];
         const includePatterns = donmergeResolved?.config.include ?? [];
-        if (excludePatterns.length === 0) return false;
+        if (excludePatterns.length === 0 || lowRiskCandidate) return false;
         try {
           return shouldExcludeFile(path, excludePatterns, includePatterns);
         } catch (error) {
@@ -830,9 +875,9 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
       throw new Error('[POLICY_UNAVAILABLE] A destination policy guide could not be read from GitHub.');
     }
 
-    // Fetch previous comments if retrigger
+    // Fetch previous comments if retrigger (or if this run may vouch for the PR)
     let activePreviousComments: PreviousComment[] = [];
-    if (prData.retrigger) {
+    if (prData.retrigger || lowRiskCandidate) {
       const previousComments = await fetchPreviousDonMergeComments(owner, repo, prNumber, githubToken);
       activePreviousComments = previousComments.filter((comment) => !comment.resolved);
       console.log('Found previous comments', { count: activePreviousComments.length });
@@ -853,6 +898,7 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
       })),
       coverage,
       incrementalSince,
+      pathRisk,
     };
   }
 
@@ -1323,7 +1369,20 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
       });
     }
 
+    // A focused run saw a subset on request; it can neither grant nor revoke a
+    // whole-PR verdict unless it found something blocking.
+    const mergeRisk = preparedFiles.pathRisk && !(preparedFiles.coverage.focused && gated.review.approved)
+      ? decideMergeRisk({
+          paths: preparedFiles.pathRisk,
+          review: gated.review,
+          coverage: preparedFiles.coverage,
+          missingPolicyFiles,
+        })
+      : undefined;
+    const approve = mergeRisk?.level === 'low' && autoApproveEnabled(this.env, owner, repo);
+
     const reviewNotes = [
+      ...(mergeRisk ? [formatMergeRisk(mergeRisk)] : []),
       ...(missingPolicyFiles.length ? [formatMissingPolicyFiles(missingPolicyFiles)] : []),
       ...(gated.review.qualityFilterPending
         ? ['A potentially critical candidate was withheld by the quality filter. Inspect the summary and reviewed changes; this review does not certify the PR as clean.']
@@ -1350,8 +1409,16 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
       {},
       runId ? () => (processorStub as any).reservePublication(runId) : undefined,
       (comments) => { expectedComments = comments; },
-      new Set(reintroduced.map((issue) => issue.fingerprint))
+      new Set(reintroduced.map((issue) => issue.fingerprint)),
+      approve
     );
+
+    if (mergeRisk) {
+      console.log('[merge-risk] decided', { owner, repo, prNumber, level: mergeRisk.level, approve, reasons: mergeRisk.reasons.slice(0, 5) });
+      const labelled = await applyRiskLabel(riskTarget(prData), mergeRisk.level);
+      // A push may have landed while the approval was being posted.
+      if (!labelled && approve) await withdrawRiskVerdict(riskTarget(prData));
+    }
 
     // A COMMENT review does not lift an earlier CHANGES_REQUESTED on GitHub.
     // Once this run is a complete, clean verdict, dismiss DonMerge's stale

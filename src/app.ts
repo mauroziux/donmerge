@@ -10,6 +10,7 @@ import { validateApiKey } from './api/auth';
 import { handleSentryWebhook } from './webhooks/sentry';
 import { handleCodeReviewQueue } from './queues/code-review-consumer';
 import { debounceSendOptions } from './queues/push-debounce';
+import { riskLabelsEnabled } from './workflows/code-review/merge-risk';
 import { syncReactionFeedback } from './workflows/code-review/reaction-feedback-sync';
 
 // Extended env type that includes all DO bindings
@@ -59,6 +60,12 @@ app.post('/webhook/github', async (c) => {
   // waitUntil cap that was cancelling Workflow.create() mid-flight.
   // Without debounce the context is forwarded verbatim (single argument).
   if (sendOptions) {
+    // The review waits, but an earlier "low risk" or approval must not outlive
+    // the push that made it stale.
+    const context = validation.context!;
+    if (riskLabelsEnabled(c.env, context.owner, context.repo)) {
+      await c.env.CODE_REVIEW_QUEUE.send({ ...context, withdrawRiskOnly: true });
+    }
     await c.env.CODE_REVIEW_QUEUE.send(validation.context!, sendOptions);
   } else {
     await c.env.CODE_REVIEW_QUEUE.send(validation.context!);

@@ -6,7 +6,7 @@
  */
 
 import { parse as parseYaml } from 'yaml';
-import type { DonmergeConfig, DonmergeSkill, DonmergeResolved } from './types';
+import type { DonmergeConfig, DonmergeSkill, DonmergeResolved, MergeRiskConfig } from './types';
 
 // Constants
 const MAX_SKILLS = 10;
@@ -58,6 +58,9 @@ export async function fetchDonmergeConfig(
       if ('severity' in obj && (!obj.severity || typeof obj.severity !== 'object' || Array.isArray(obj.severity) ||
         !Object.values(obj.severity).every(value => ['critical', 'suggestion', 'low'].includes(String(value))))) {
         throw new Error('Invalid .donmerge field: severity');
+      }
+      if ('risk' in obj && !isValidRiskConfig(obj.risk)) {
+        throw new Error('Invalid .donmerge field: risk');
       }
     }
 
@@ -132,7 +135,24 @@ export function validateDonmergeConfig(raw: unknown): DonmergeConfig {
     }
   }
 
+  // Merge-risk paths. All or nothing: dropping a bad `human` entry would
+  // silently widen what counts as low risk.
+  if (isValidRiskConfig(obj.risk)) {
+    config.risk = {
+      ...(obj.risk.low ? { low: obj.risk.low } : {}),
+      ...(obj.risk.human ? { human: obj.risk.human } : {}),
+    };
+  }
+
   return config;
+}
+
+function isValidRiskConfig(raw: unknown): raw is MergeRiskConfig {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+  return Object.entries(raw).every(([key, value]) =>
+    (key === 'low' || key === 'human') &&
+    Array.isArray(value) && value.every((item) => typeof item === 'string')
+  );
 }
 
 /**

@@ -89,6 +89,31 @@ DonMerge installs as a GitHub App and automatically reviews PRs in configured re
 | **Incremental re-reviews** — after a fully covered, clean review, a push reviews only files changed since that SHA. Falls back to the full diff on force-push, base change, compare failure, an incomplete or blocking prior review, unresolved threads, or uncertain saved state. | on | `DONMERGE_INCREMENTAL_REVIEW=false` |
 | **Trivial skip** — PRs made only of docs/metadata/lockfiles complete a neutral check ("Trivial change — review skipped") without an LLM pass. Any high-risk signal (e.g. `.github/webhook-*.yml`) or explicit `@donmerge` request overrides the skip. | on | `DONMERGE_SKIP_TRIVIAL=false` |
 
+#### Merge-risk labels
+
+For repositories in `DONMERGE_RISK_LABEL_REPOS`, every review ends with one of two labels, and the review body says why:
+
+- **`low-risk`**: every changed file is on the low-risk list, DonMerge reviewed all of them in this run, and nothing blocking, unconfirmed or unresolved is left.
+- **`needs-human-review`**: everything else, including reviews that fail or are skipped.
+
+The built-in low-risk list is documentation, tests, translations and stylesheets. Dependencies, CI/deployment, migrations, configuration, agent instructions (including files listed as `skills`) and deleted files always need a human. A repository can adjust the rest in `.donmerge`, which is read from the destination branch, so a PR cannot relax its own rules:
+
+```yaml
+risk:
+  low:                 # replaces the built-in list
+    - "docs/**"
+    - "tests/**"
+    - "resources/views/marketing/**"
+  human:               # always needs a person, on top of the built-in rules
+    - "docs/legal/**"
+```
+
+Low-risk candidates always get a full review: the trivial skip, the incremental shortcut and `.donmerge` excludes do not apply to them. A new push removes `low-risk` immediately, before the debounced review runs. DonMerge owns both labels and recalculates them on each run, so a label changed by hand does not stick.
+
+With `DONMERGE_AUTO_APPROVE_REPOS` set, a `low-risk` PR also gets an approving review, dismissed on the next push. It is off by default. GitHub only counts reviews from accounts with write access towards required approvals; reports suggest an App needs `Contents: write` for that, so verify it on your repository first.
+
+#### Incremental review state
+
 Incremental state lives in D1 (`review_state` and `review_incremental_baselines`, migrations 0005–0006 and 0011). The clean-baseline marker is created only after an eligible review; pre-0011 states require a fresh full review before incremental reuse. The per-PR Durable Object preserves uncertainty across interrupted or failed state writes. Coverage notes identify incremental runs. If earlier review threads remain unresolved, an otherwise clean check is neutral and the review requests changes; repository protection settings determine whether that prevents merging.
 
 Scoped review memory is disabled by default until its quality has been evaluated. For a controlled pilot, set `DONMERGE_SCOPED_MEMORY=true` and `DONMERGE_SCOPED_MEMORY_REPOS` to a comma-separated list of exact `owner/repo` names. Matching is case-insensitive; a missing or empty switch or list enables no repositories. Set `DONMERGE_SCOPED_MEMORY=false` to stop injecting new scoped memory everywhere, regardless of the list. Previously active repository-wide legacy preferences remain eligible, but their revocations and scope changes are honored even after rollback. These settings do not change stored rules or their revocation state.
@@ -243,6 +268,8 @@ Key variables:
 | `REVIEW_PUSH_DEBOUNCE_SECONDS` | No | Push-debounce window in seconds for `synchronize` reviews (default `600`, `0` disables). See [Cost controls](#cost-controls-automatic-reviews). |
 | `DONMERGE_INCREMENTAL_REVIEW` | No | `false` disables incremental re-reviews (default on). See [Cost controls](#cost-controls-automatic-reviews). |
 | `DONMERGE_SKIP_TRIVIAL` | No | `false` reviews docs/lockfile-only PRs like any other (default: skip with a neutral check). See [Cost controls](#cost-controls-automatic-reviews). |
+| `DONMERGE_RISK_LABEL_REPOS` | No | Comma-separated `owner/repo` list that gets merge-risk labels (default: none). See [Merge-risk labels](#merge-risk-labels). |
+| `DONMERGE_AUTO_APPROVE_REPOS` | No | Subset of the above where low-risk PRs are also approved (default: none). |
 | `GITHUB_WEBHOOK_SECRET` | Webhook mode | Webhook signature validation |
 | `GITHUB_APP_ID` | Webhook mode | GitHub App ID |
 | `GITHUB_APP_PRIVATE_KEY` | Webhook mode | GitHub App private key (PEM) |
