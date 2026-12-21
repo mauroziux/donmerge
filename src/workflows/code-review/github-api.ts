@@ -177,7 +177,7 @@ export async function fetchInheritedCommitRefs(
 export async function githubFetch<T>(
   url: string,
   token: string,
-  method: 'GET' | 'POST' | 'PATCH' | 'PUT' = 'GET',
+  method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE' = 'GET',
   body?: unknown
 ): Promise<T> {
   const response = await fetch(url, {
@@ -501,7 +501,9 @@ export async function publishReview(
   pollOptions: { tries?: number; delayMs?: number } = {},
   reservePublication?: () => Promise<boolean>,
   onExpectedComments?: (comments: Array<{ path: string; fingerprint: string }>) => void,
-  reintroducedFingerprints: ReadonlySet<string> = new Set()
+  reintroducedFingerprints: ReadonlySet<string> = new Set(),
+  /** Submit a clean review as APPROVE instead of COMMENT. */
+  approve = false
 ): Promise<DroppedComment[]> {
   const existingFingerprints = new Set<string>();
   const emittedFingerprints = new Set<string>();
@@ -619,7 +621,7 @@ export async function publishReview(
   const payload = {
     commit_id: headSha,
     body: buildReviewMeta({ headSha, baseRef, runId }) + body,
-    event: review.approved ? 'COMMENT' : 'REQUEST_CHANGES',
+    event: !review.approved ? 'REQUEST_CHANGES' : approve ? 'APPROVE' : 'COMMENT',
     comments,
   };
 
@@ -643,15 +645,30 @@ export async function publishReview(
   // re-sending: an accepted-but-lost POST is detected, never duplicated (004-U4).
   // Idempotency-safe: githubFetch throws on non-2xx before returning, so a
   // successful post is never retried.
+  const postReview = () => githubFetch(
+    `https://api.github.com/repos/${owner}/${repo}/pulls/${prNumber}/reviews`,
+    token,
+    'POST',
+    payload
+  );
   await withBoundedRetry(
     async () => {
       try {
-        return await githubFetch(
-          `https://api.github.com/repos/${owner}/${repo}/pulls/${prNumber}/reviews`,
-          token,
-          'POST',
-          payload
-        );
+        try {
+          return await postReview();
+        } catch (error) {
+          // A 403 or validation 422 is a definite "not accepted", so posting
+          // again cannot duplicate. GitHub answers that when it will not take
+          // an APPROVE (e.g. on DonMerge's own PR): keep the review as COMMENT.
+          const refused = payload.event === 'APPROVE' &&
+            error instanceof GitHubApiError &&
+            (error.status === 403 || error.status === 422) &&
+            !isTransientGitHubError(error);
+          if (!refused) throw error;
+          console.warn('GitHub refused the approval; posting a comment review', { owner, repo, prNumber, status: error.status });
+          payload.event = 'COMMENT';
+          return await postReview();
+        }
       } catch (error) {
         // Any failure on the POST may be an accepted-but-lost request (transient
         // 422, dropped connection, transport rejection). Poll for the marker:

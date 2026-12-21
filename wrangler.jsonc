@@ -34,6 +34,10 @@
 		// Populate with exact owner/repo names for a pilot; empty permits no repos.
 		"DONMERGE_SCOPED_MEMORY_REPOS": "",
 		"DONMERGE_REACTION_SYNC": "true",
+		// Merge-risk labels (low-risk / needs-human-review), per repository.
+		"DONMERGE_RISK_LABEL_REPOS": "tableoltd/rms,tableoltd/tableo-s3-browser-app",
+		// Repositories where a low-risk PR is also approved. Empty = never approve.
+		"DONMERGE_AUTO_APPROVE_REPOS": "",
 		// Sentry webhook integration (optional)
 		// SENTRY_WEBHOOK_SECRET: HMAC-SHA256 secret for verifying Sentry webhook signatures
 		// SENTRY_REPO_MAP: Maps Sentry org/project slugs to GitHub repos

@@ -55,6 +55,10 @@ export interface WorkerEnv {
   DONMERGE_SECOND_PASS?: string;
   /** 'true' → inject full reviewed files at head as untrusted context (003-U1). */
   DONMERGE_FILE_CONTEXT?: string;
+  /** Comma-separated owner/repo list that gets merge-risk labels. Empty = off. */
+  DONMERGE_RISK_LABEL_REPOS?: string;
+  /** Subset of the above where low-risk PRs are also APPROVED. Empty = off. */
+  DONMERGE_AUTO_APPROVE_REPOS?: string;
   /** Max prompts a large PR is split into for review (default 3, max 6). */
   DONMERGE_MAX_REVIEW_CHUNKS?: string;
   REPO_CONFIGS?: string;     // "owner/repo:branch,owner/repo2:branch2" - branch is optional
@@ -340,6 +344,8 @@ export interface WebhookContext {
   inReplyToId?: number;
   /** Head SHA when the triggering event carries it (pull_request events). */
   headSha?: string;
+  /** Only withdraw the previous merge-risk verdict; never starts a review. */
+  withdrawRiskOnly?: boolean;
   /** GitHub `action` of the triggering event (e.g. opened/synchronize) — set
    *  only for review triggers on pull_request events. The queue consumer uses
    *  it to drop debounced pushes superseded by a newer head. */
@@ -431,6 +437,15 @@ export interface DonmergeConfig {
   instructions?: string;
   /** Path-specific severity overrides. Map of glob pattern → severity. */
   severity?: Record<string, 'critical' | 'suggestion' | 'low'>;
+  /** Which paths may skip a human reviewer (merge-risk labels). */
+  risk?: MergeRiskConfig;
+}
+
+export interface MergeRiskConfig {
+  /** Globs that count as low risk. Replaces the built-in list. */
+  low?: string[];
+  /** Globs that always need a human, on top of the built-in ones. */
+  human?: string[];
 }
 
 /**
