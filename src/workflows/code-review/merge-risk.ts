@@ -111,10 +111,15 @@ export function decideMergeRisk(input: {
   review: ReviewResult;
   coverage: CoverageManifest;
   missingPolicyFiles: string[];
+  /**
+   * Every open DonMerge thread, suggestions included. The approval gate lets
+   * non-blocking ones through; going without a human does not.
+   */
+  openThreads: number;
 }): MergeRiskDecision {
   const { paths, review, coverage, missingPolicyFiles } = input;
   const reasons = [...paths.reasons];
-  if ((review.unresolvedReviewThreads ?? 0) > 0) reasons.push('earlier DonMerge threads are still open');
+  if (input.openThreads > 0) reasons.push('earlier DonMerge threads are still open');
   else if (!review.approved) reasons.push('blocking findings');
   // `incrementalSince` runs only vouch for the last commits, not the whole PR.
   if (!coverage.scopeComplete || coverage.excludedPolicyCount > 0 || coverage.incrementalSince) {

@@ -53,14 +53,15 @@ describe('decideMergeRisk', () => {
   const coverage = { scopeComplete: true, excludedPolicyCount: 0 } as CoverageManifest;
   const review = { approved: true } as ReviewResult;
   const decide = (over: Partial<Parameters<typeof decideMergeRisk>[0]> = {}) =>
-    decideMergeRisk({ paths: { eligible: true, reasons: [] }, review, coverage, missingPolicyFiles: [], ...over }).level;
+    decideMergeRisk({ paths: { eligible: true, reasons: [] }, review, coverage, missingPolicyFiles: [], openThreads: 0, ...over }).level;
 
   it('is low only when paths, coverage and review are all clean', () => {
     expect(decide()).toBe('low');
     expect(decide({ paths: { eligible: false, reasons: ['x'] } })).toBe('human');
     expect(decide({ missingPolicyFiles: ['a.md'] })).toBe('human');
+    expect(decide({ openThreads: 1 })).toBe('human'); // even a suggestion the approval gate ignores
     for (const bad of [{ approved: false }, { verificationPending: true }, { qualityFilterPending: true },
-      { memoryProvenancePending: true }, { unresolvedReviewThreads: 1 }]) {
+      { memoryProvenancePending: true }]) {
       expect(decide({ review: { ...review, ...bad } as ReviewResult })).toBe('human');
     }
     for (const bad of [{ scopeComplete: false }, { excludedPolicyCount: 1 }, { incrementalSince: 'sha' }]) {

@@ -59,6 +59,8 @@ export interface WorkerEnv {
   DONMERGE_RISK_LABEL_REPOS?: string;
   /** Subset of the above where low-risk PRs are also APPROVED. Empty = off. */
   DONMERGE_AUTO_APPROVE_REPOS?: string;
+  /** Max prompts a large PR is split into for review (default 3, max 6). */
+  DONMERGE_MAX_REVIEW_CHUNKS?: string;
   REPO_CONFIGS?: string;     // "owner/repo:branch,owner/repo2:branch2" - branch is optional
   REVIEW_TRIGGER?: string;
   DONMERGE_POST_FIXED_REPLIES?: string;
@@ -238,6 +240,8 @@ export interface PreviousComment {
   codeSnippet?: string;
   resolved?: boolean;
   resolutionReplyId?: number;
+  /** Replies humans left in this thread (oldest first). */
+  humanReplies?: string[];
   /** GraphQL node id of the review thread this comment opened (for resolveReviewThread). */
   threadId?: string;
   /** Commit the comment was originally anchored to. */

@@ -6,6 +6,7 @@ import { describe, it, expect } from 'vitest';
 import {
   countOutstandingDonmergeThreads,
   applyApprovalGate,
+  isBlockingThread,
 } from '../approval-gate';
 import type { PreviousComment, ReviewResult } from '../types';
 
@@ -113,5 +114,29 @@ describe('applyApprovalGate', () => {
   it('never throws', () => {
     const review = makeReview({ approved: true });
     expect(() => applyApprovalGate(review, [])).not.toThrow();
+  });
+});
+
+describe('non-blocking threads do not withhold approval', () => {
+  const clean = (): ReviewResult => ({ approved: true, summary: 'Clean.', lineComments: [], criticalIssues: [], suggestions: [] });
+  const thread = (body: string) => ({ id: 1, path: 'a.php', line: 96, body, resolved: false });
+
+  it.each([
+    '<!-- DONMERGE_META: {} -->\n\n🟡 **Suggestion:** This is non-blocking. lastActivityAt() runs an extra query.',
+    '🟢 **Low:** naming nit',
+    'Some text. This is non-blocking.',
+  ])('approves with only a suggestion thread open: %s', (body) => {
+    const result = applyApprovalGate(clean(), [thread(body)]);
+    expect(result.overridden).toBe(false);
+    expect(result.review.approved).toBe(true);
+    expect(isBlockingThread(thread(body))).toBe(false);
+  });
+
+  it('still withholds for critical or unclassifiable threads', () => {
+    expect(isBlockingThread(thread('🔴 **Issue:** body exceeds the limit'))).toBe(true);
+    expect(isBlockingThread(thread('something odd'))).toBe(true);
+    const result = applyApprovalGate(clean(), [thread('🟡 **Suggestion:** minor'), thread('🔴 **Issue:** real bug')]);
+    expect(result.overridden).toBe(true);
+    expect(result.outstandingCount).toBe(1);
   });
 });

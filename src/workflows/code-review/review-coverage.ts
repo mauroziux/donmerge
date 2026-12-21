@@ -48,13 +48,32 @@ export interface PlanReviewFilesInput {
   isExcluded: (path: string) => boolean;
   /** Max files allowed in the prompt (MAX_REVIEW_FILES / push-API override). */
   maxFiles: number;
-  /** Max total diff characters allowed in the prompt. */
+  /** Max total diff characters allowed in ONE prompt (per review chunk). */
   diffCharBudget: number;
+  /**
+   * How many prompts (chunks) a large PR may be split into. Each chunk gets
+   * its own `maxFiles` and `diffCharBudget`, so the reviewable diff grows to
+   * `maxChunks × diffCharBudget` without overloading any single prompt.
+   * Defaults to 1 (single prompt, the historical behaviour).
+   */
+  maxChunks?: number;
+  /**
+   * Order eligible files by review risk (entrypoints, auth, migrations and
+   * backend code before frontend, tests and docs) before budgets apply, so a
+   * budget that runs out drops the least risky files. Defaults to true.
+   */
+  prioritize?: boolean;
 }
 
 export interface CoveragePlan {
   /** Files that should be rendered into the prompt, in order. */
   selected: DiscoveredFile[];
+  /**
+   * `selected` split into prompt-sized chunks (each within the per-prompt
+   * file and character budgets). Always at least one chunk when anything is
+   * selected; `selected` is these chunks flattened in order.
+   */
+  chunks: DiscoveredFile[][];
   /** Per-file coverage decision for every discovered file. */
   entries: FileCoverageEntry[];
   /** Focus paths were requested but matched none of the discovered files. */
@@ -85,6 +104,75 @@ function matchesFocus(filename: string, focus: string): boolean {
   return filename === focus || filename.endsWith(`/${focus}`);
 }
 
+// ── Review priority ─────────────────────────────────────────────────────────
+
+/**
+ * Review-risk tier of a path: lower reviews first. Deterministic and
+ * path-only, so the same PR always plans the same way.
+ *
+ *   0 — entrypoints and trust boundaries: controllers/routes/APIs, middleware,
+ *       auth/policies, webhooks, migrations/schema, config, CI/deploy, and
+ *       hand-written public JavaScript served to browsers
+ *   1 — other backend/application source
+ *   2 — frontend components and client code
+ *   3 — tests, fixtures, mocks, stories
+ *   4 — docs, translations, styles, snapshots, lockfiles, generated output
+ */
+export function fileReviewPriority(path: string): number {
+  const p = path.replace(/\\/g, '/');
+  const lower = p.toLowerCase();
+  const base = lower.split('/').pop() ?? lower;
+
+  if (
+    /(^|\/)(lang|locales?|i18n|translations?)\//.test(lower) ||
+    /\.(md|mdx|txt|rst|adoc|css|scss|sass|less|svg|png|jpe?g|gif|webp|ico|snap|lock|map)$/.test(lower) ||
+    /(^|\/)(docs?|documentation)\//.test(lower) ||
+    /(^|\/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|composer\.lock)$/.test(lower) ||
+    /\.min\.(js|css)$/.test(lower) ||
+    /(^|\/)(dist|build|vendor|generated)\//.test(lower)
+  ) {
+    return 4;
+  }
+
+  if (
+    /(^|\/)(tests?|__tests__|spec|specs|fixtures?|__mocks__|mocks?|stories|e2e|cypress|playwright)\//.test(lower) ||
+    /\.(test|spec|stories)\.[a-z0-9]+$/.test(base) ||
+    /test\.php$/.test(base)
+  ) {
+    return 3;
+  }
+
+  if (
+    /(^|\/)(http\/)?controllers?\//.test(lower) ||
+    /(^|\/)(middleware|policies|guards?|auth|security|permissions?)\//.test(lower) ||
+    /(middleware|policy|guard|auth|permission|signature|webhook|token|crypto|session)[^/]*\.(php|ts|js|mjs|cjs|py|rb|go|java|kt|cs|rs)$/.test(base) ||
+    /(^|\/)(routes?|api|webhooks?)\//.test(lower) ||
+    /(^|\/)(database\/)?migrations?\//.test(lower) ||
+    /(^|\/)(schema|prisma)\b/.test(lower) ||
+    /(^|\/)config\//.test(lower) ||
+    /(^|\/)\.github\/workflows\//.test(lower) ||
+    /(^|\/)(dockerfile|docker-compose[^/]*|wrangler\.(jsonc?|toml))$/.test(lower) ||
+    /^public\/[^/]+\.(js|mjs)$/.test(lower) ||
+    /\.sql$/.test(lower)
+  ) {
+    return 0;
+  }
+
+  if (/\.(vue|svelte|jsx|tsx)$/.test(lower) || /(^|\/)(resources\/js|frontend|client|web|ui|components|pages|views)\//.test(lower)) {
+    return 2;
+  }
+
+  return 1;
+}
+
+/** Stable sort by review priority (ties keep GitHub's order). */
+export function prioritizeFiles<T extends { filename: string }>(files: T[]): T[] {
+  return files
+    .map((file, index) => ({ file, index, tier: fileReviewPriority(file.filename) }))
+    .sort((a, b) => a.tier - b.tier || a.index - b.index)
+    .map(({ file }) => file);
+}
+
 /**
  * Decide which discovered files reach the prompt.
  *
@@ -92,8 +180,11 @@ function matchesFocus(filename: string, focus: string): boolean {
  *   1. focus scope (explicit request; no match is surfaced, never silently
  *      widened back to the full diff)
  *   2. .donmerge exclude/include policy
- *   3. file-count budget (maxFiles)
- *   4. diff-character budget (files whole, never mid-hunk cuts)
+ *   3. review priority (riskiest files first, see fileReviewPriority)
+ *   4. file-count budget (maxFiles, per chunk)
+ *   5. diff-character budget (per chunk; files whole, never mid-hunk cuts)
+ *
+ * Files are packed first-fit into up to `maxChunks` prompt-sized chunks.
  *
  * Files without a patch never consume prompt budget: they are recorded as
  * `no-patch` so the manifest can report the limitation honestly.
@@ -108,12 +199,14 @@ export function planReviewFiles(input: PlanReviewFilesInput): CoveragePlan {
   const focusNoMatch = focused && focusMatches.length === 0;
 
   const entries: FileCoverageEntry[] = [];
-  const selected: DiscoveredFile[] = [];
   let diffTruncated = false;
-  let charBudget = Math.max(0, input.diffCharBudget);
-  let fileBudget = Math.max(0, input.maxFiles);
+  const charBudget = Math.max(0, input.diffCharBudget);
+  const fileBudget = Math.max(0, input.maxFiles);
+  const maxChunks = Math.max(1, Math.floor(input.maxChunks ?? 1));
+  const chunks: Array<{ files: DiscoveredFile[]; chars: number }> = [];
 
-  const candidates = focused ? focusMatches : input.discovered;
+  const unordered = focused ? focusMatches : input.discovered;
+  const candidates = input.prioritize === false ? unordered : prioritizeFiles(unordered);
 
   for (const file of input.discovered) {
     if (focused && !focus.some((f) => matchesFocus(file.filename, f))) {
@@ -152,34 +245,38 @@ export function planReviewFiles(input: PlanReviewFilesInput): CoveragePlan {
     }
 
     const blockChars = fileBlockChars(file);
-    if (fileBudget === 0) {
+    let target = fileBudget > 0
+      ? chunks.find((chunk) => chunk.files.length < fileBudget && chunk.chars + blockChars <= charBudget)
+      : undefined;
+    if (!target && fileBudget > 0 && blockChars <= charBudget && chunks.length < maxChunks) {
+      target = { files: [], chars: 0 };
+      chunks.push(target);
+    }
+
+    if (!target) {
+      const fileBudgetExhausted =
+        fileBudget === 0 ||
+        (chunks.length >= maxChunks && chunks.every((chunk) => chunk.files.length >= fileBudget));
+      if (!fileBudgetExhausted) diffTruncated = true;
       entries.push({
         path: file.filename,
         status: 'pending-budget',
-        reason: `max file budget (${input.maxFiles}) reached`,
+        reason: fileBudgetExhausted
+          ? `max file budget (${input.maxFiles}${maxChunks > 1 ? ` × ${maxChunks} chunks` : ''}) reached`
+          : `diff character budget (${input.diffCharBudget}${maxChunks > 1 ? ` × ${maxChunks} chunks` : ''}) reached`,
         patchChars,
       });
       continue;
     }
 
-    if (blockChars > charBudget) {
-      diffTruncated = true;
-      entries.push({
-        path: file.filename,
-        status: 'pending-budget',
-        reason: `diff character budget (${input.diffCharBudget}) reached`,
-        patchChars,
-      });
-      continue;
-    }
-
-    fileBudget -= 1;
-    charBudget -= blockChars;
-    selected.push(file);
+    target.files.push(file);
+    target.chars += blockChars;
     entries.push({ path: file.filename, status: 'reviewed', patchChars });
   }
 
-  return { selected, entries, focusNoMatch, focused, diffTruncated };
+  const chunkFiles = chunks.map((chunk) => chunk.files);
+  const selected = chunkFiles.flat();
+  return { selected, chunks: chunkFiles, entries, focusNoMatch, focused, diffTruncated };
 }
 
 // ── Manifest ────────────────────────────────────────────────────────────────
@@ -365,4 +462,43 @@ export function coverageReportText(manifest: CoverageManifest): string {
 
   lines.push('This verdict applies only to the reviewed scope; it does not certify the rest of the PR.');
   return lines.join('\n');
+}
+
+/**
+ * Files that were planned but never reached a model (e.g. a review chunk was
+ * skipped for time or failed): move them from reviewed to pending so the
+ * manifest, the check run and the verdict stay honest.
+ */
+export function markFilesUnreviewed(
+  manifest: CoverageManifest,
+  paths: string[],
+  reason: string
+): CoverageManifest {
+  const unique = [...new Set(paths)];
+  if (unique.length === 0) return manifest;
+  const added = unique.map((path) => ({ path, status: 'pending-budget' as const, reason }));
+  return {
+    ...manifest,
+    reviewedCount: Math.max(0, manifest.reviewedCount - unique.length),
+    pendingCount: manifest.pendingCount + unique.length,
+    scopeComplete: false,
+    pending: [...added, ...manifest.pending].slice(0, MAX_PENDING_DISPLAY),
+  };
+}
+
+/**
+ * One-line warning for the review summary when the run did not cover the
+ * whole PR, so a clean-sounding summary can never read as a certification of
+ * files the model never saw. Undefined for full-coverage and incremental runs
+ * (an incremental run's scope is explained by its own note).
+ */
+export function partialScopeSummaryNote(manifest: CoverageManifest): string | undefined {
+  if (manifest.scopeComplete || manifest.incrementalSince) return undefined;
+  const notReviewed = manifest.pendingCount + manifest.focusedOutCount;
+  if (notReviewed === 0) return undefined;
+  return (
+    `⚠️ Partial review: ${manifest.reviewedCount} of ${manifest.discoveredCount} changed file(s) reached the model ` +
+    `(${notReviewed} not reviewed${manifest.excludedPolicyCount > 0 ? `, ${manifest.excludedPolicyCount} excluded by repo policy` : ''}). ` +
+    'The summary and findings above cover only the reviewed files; see Coverage in the PR description for the list.'
+  );
 }

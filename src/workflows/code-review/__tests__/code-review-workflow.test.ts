@@ -1126,7 +1126,7 @@ describe('prepareFiles', () => {
     mockFetch.mockImplementation(async (url: string) => {
       if (url.includes('/pulls/42/files')) {
         return filesResponse(
-          Array.from({ length: 3 }, (_, i) => ({
+          Array.from({ length: 7 }, (_, i) => ({
             filename: `f${i}.ts`,
             patch: '@@ -1 +1 @@\n+' + 'x'.repeat(200),
           }))
@@ -1141,15 +1141,16 @@ describe('prepareFiles', () => {
       return { ok: true, json: async () => ({}) };
     });
 
-    // maxFiles=2 forces one file out
-    const pr = { ...prData(), maxFiles: 2, changedFilesCount: 3 };
+    // maxFiles=2 per prompt × 3 default chunks = 6 files; the 7th stays out
+    const pr = { ...prData(), maxFiles: 2, changedFilesCount: 7 };
     const prepared = await (makeWorkflow() as unknown as {
-      prepareFiles: (p: unknown) => Promise<WorkflowPreparedFiles>;
+      prepareFiles: (p: unknown) => Promise<WorkflowPreparedFiles & { reviewChunks?: string[][] }>;
     }).prepareFiles(pr);
 
     expect(prepared.coverage.scopeComplete).toBe(false);
-    expect(prepared.coverage.reviewedCount).toBe(2);
+    expect(prepared.coverage.reviewedCount).toBe(6);
     expect(prepared.coverage.pendingCount).toBe(1);
-    expect(prepared.filePatches).toHaveLength(2);
+    expect(prepared.filePatches).toHaveLength(6);
+    expect(prepared.reviewChunks).toEqual([['f0.ts', 'f1.ts'], ['f2.ts', 'f3.ts'], ['f4.ts', 'f5.ts']]);
   });
 });
