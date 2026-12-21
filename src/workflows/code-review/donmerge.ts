@@ -141,6 +141,7 @@ export function validateDonmergeConfig(raw: unknown): DonmergeConfig {
     config.risk = {
       ...(obj.risk.low ? { low: obj.risk.low } : {}),
       ...(obj.risk.human ? { human: obj.risk.human } : {}),
+      ...(obj.risk.max_lines !== undefined ? { max_lines: obj.risk.max_lines } : {}),
     };
   }
 
@@ -150,8 +151,9 @@ export function validateDonmergeConfig(raw: unknown): DonmergeConfig {
 function isValidRiskConfig(raw: unknown): raw is MergeRiskConfig {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
   return Object.entries(raw).every(([key, value]) =>
-    (key === 'low' || key === 'human') &&
-    Array.isArray(value) && value.every((item) => typeof item === 'string')
+    key === 'max_lines'
+      ? typeof value === 'number' && value > 0
+      : (key === 'low' || key === 'human') && Array.isArray(value) && value.every((item) => typeof item === 'string')
   );
 }
 

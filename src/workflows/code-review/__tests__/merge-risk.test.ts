@@ -1,77 +1,102 @@
 import { describe, it, expect } from 'vitest';
-import { assessPathRisk, autoApproveEnabled, decideMergeRisk, formatMergeRisk, riskLabelsEnabled } from '../merge-risk';
+import { assessPathRisk, autoApproveEnabled, decideMergeRisk, formatMergeRisk, riskLabelsEnabled, type PathRisk } from '../merge-risk';
 import { fetchDonmergeConfig, validateDonmergeConfig } from '../donmerge';
 import type { CoverageManifest } from '../review-coverage';
 import type { ReviewResult } from '../types';
 
-const file = (filename: string, extra = {}) => ({ filename, patch: '@@ -1 +1 @@\n+x', ...extra });
-const eligible = (...names: string[]) => assessPathRisk(names.map((name) => file(name))).eligible;
+const file = (filename: string, extra = {}) => ({ filename, patch: '@@ -1 +1 @@\n+x', changes: 1, ...extra });
+const level = (...names: string[]) => assessPathRisk(names.map((name) => file(name))).level;
 
 describe('assessPathRisk', () => {
-  it('accepts docs, tests, translations and styles, even when they mention sensitive words', () => {
-    expect(eligible('docs/guide.md', 'README.md', 'lang/es/auth.php', 'resources/lang/es/x.php',
-      'tests/Feature/Auth/LoginTest.php', 'src/a/__tests__/pay.ts', 'public/css/app.css')).toBe(true);
+  it('risk 1: docs, tests, translations and looks, even when they mention sensitive words', () => {
+    expect(level('docs/guide.md', 'README.md', 'lang/es/auth.php', 'resources/lang/es/payments.php',
+      'tests/Feature/Auth/LoginTest.php', 'src/a/__tests__/pay.ts', 'public/css/checkout.css', 'public/logo.png')).toBe(1);
+  });
+
+  it('risk 1: a visual template edit, but not a behavioural one', () => {
+    const vue = (after: string) => assessPathRisk([file('resources/js/a.vue', { patch: `@@ -1 +1 @@\n-<p class="a">x</p>\n+${after}` })]).level;
+    expect(vue('<p class="b">x</p>')).toBe(1);
+    expect(vue('<p v-if="y" class="a">x</p>')).toBe(2);
   });
 
   it.each([
-    'app/Models/Booking.php', 'package.json', 'composer.lock', 'docs/requirements.txt', '.github/README.md',
-    'tests/database/migrations/x.php', 'docs/seed.sql', 'docs/config/a.md', 'AGENTS.md', 'docs/CLAUDE.md',
-    '.agents/skills/a/notes.md', 'CONTRIBUTING.md', '.donmerge', 'tests/Dockerfile', 'tests/.env.testing',
-  ])('needs a human for %s', (name) => expect(eligible(name)).toBe(false));
+    'app/Models/Booking.php', 'app/Services/RechargeableService.php', 'config/trials.php', '.env.example',
+    'app/Http/Middleware/Language.php', 'src/a.ts',
+  ])('risk 2: ordinary code in %s', (name) => expect(level(name)).toBe(2));
 
-  it('one risky file is enough', () => expect(eligible('README.md', 'app/helpers.php')).toBe(false));
-  it('no files is not low risk', () => expect(assessPathRisk([]).eligible).toBe(false));
+  it.each([
+    'package.json', 'composer.lock', '.github/workflows/ci.yml', 'deploy.php', 'tests/Dockerfile', '.env.testing',
+    'AGENTS.md', 'docs/CLAUDE.md', '.agents/skills/a/notes.md', '.donmerge',
+    'database/migrations/2026_x.php', 'app/a.sql', 'config/session.php', 'config/auth.php',
+    'app/Domain/Payments/X.php', 'app/Services/BillingRestaurantService.php', 'resources/js/useStripeCheckout.ts',
+    'app/Policies/BookingPolicy.php', 'app/Http/Middleware/SecurityHeaders.php', 'app/Http/Controllers/Auth/X.php',
+  ])('risk 3: %s', (name) => expect(level('README.md', name)).toBe(3));
 
-  it('judges a rename by its old name too, and distrusts deletions and unreadable diffs', () => {
-    expect(assessPathRisk([file('docs/a.md', { previous_filename: 'app/a.php' })]).eligible).toBe(false);
-    expect(assessPathRisk([file('docs/a.md', { previous_filename: 'docs/b.md' })]).eligible).toBe(true);
-    expect(assessPathRisk([file('tests/a.php', { status: 'removed' })]).eligible).toBe(false);
-    expect(assessPathRisk([{ filename: 'docs/a.md' }]).eligible).toBe(false);
+  it('counts only lines of code towards the size limit', () => {
+    const sized = (name: string, changes: number, config = {}) => assessPathRisk([file(name, { changes })], { config });
+    expect(sized('app/a.php', 400).level).toBe(2);
+    expect(sized('app/a.php', 401)).toMatchObject({ level: 3, reasons: ['large change: 401 lines of code (limit 400)'] });
+    expect(sized('tests/a.php', 5000).level).toBe(1);
+    expect(sized('app/a.php', 401, { max_lines: 500 }).level).toBe(2);
   });
 
-  it('lets .donmerge widen or narrow the list, but never past the built-in guards', () => {
-    const risk = { low: ['app/**', 'docs/**', '**/*.json'], human: ['docs/legal/**'] };
-    const at = (name: string) => assessPathRisk([file(name)], risk).eligible;
-    expect(at('app/Views/Card.php')).toBe(true);
-    expect(at('app/Http/Middleware/X.php')).toBe(false);
-    expect(at('app/Billing/X.php')).toBe(false);
-    expect(at('package.json')).toBe(false);
-    expect(at('docs/legal/terms.md')).toBe(false);
-    expect(at('tests/a.ts')).toBe(false); // `low` replaces the default list
+  it('judges a rename by its old name too', () => {
+    expect(assessPathRisk([file('docs/a.md', { previous_filename: 'app/a.php' })]).level).toBe(2);
+    expect(assessPathRisk([file('docs/a.md', { previous_filename: 'app/Payments/a.php' })]).level).toBe(3);
   });
 
-  it('treats files the reviewer is instructed by as policy', () => {
-    expect(assessPathRisk([file('docs/TESTING.md')], undefined, ['docs/TESTING.md']).eligible).toBe(false);
+  it('applies .donmerge, but never past the guards on dependencies, deployment and policy', () => {
+    const at = (name: string) => assessPathRisk([file(name)], {
+      config: { low: ['app/Views/**', '**/*.json', '.github/**'], human: ['app/Booking/**', 'docs/legal/**'] },
+      policyPaths: ['docs/TESTING.md'],
+      isExcluded: (path) => path.startsWith('generated/') || path === 'yarn.lock',
+    }).level;
+    expect(at('app/Views/Card.php')).toBe(1);
+    expect(at('generated/api.ts')).toBe(1);
+    expect(at('docs/a.md')).toBe(1); // `low` adds to the built-in list
+    for (const name of ['app/Booking/X.php', 'docs/legal/terms.md', 'docs/TESTING.md', 'package.json', 'yarn.lock', '.github/a.yml']) {
+      expect(at(name)).toBe(3);
+    }
   });
 
-  it('keeps hostile filenames inside their code span', () => {
-    expect(assessPathRisk([file('a`\n# x')]).reasons[0]).toBe('`a# x`: outside the low-risk paths');
+  it('no files is risk 3', () => expect(assessPathRisk([]).level).toBe(3));
+
+  it('groups reasons and keeps hostile filenames inside their code span', () => {
+    expect(assessPathRisk([file('payments/a`\n# x.ts'), file('payments/b.ts')]).reasons).toEqual(['payments (`payments/a# x.ts` and 1 more)']);
   });
 });
 
 describe('decideMergeRisk', () => {
-  const coverage = { scopeComplete: true, excludedPolicyCount: 0 } as CoverageManifest;
-  const review = { approved: true } as ReviewResult;
-  const decide = (over: Partial<Parameters<typeof decideMergeRisk>[0]> = {}) =>
-    decideMergeRisk({ paths: { eligible: true, reasons: [] }, review, coverage, missingPolicyFiles: [], openThreads: 0, ...over }).level;
+  const coverage = { discoveredCount: 2, changedFilesCount: 2, pendingCount: 0 } as CoverageManifest;
+  const paths: PathRisk = { level: 2, reasons: ['r'], unreviewedCode: 0, plannedPending: 0 };
+  const decide = (over: { paths?: Partial<PathRisk>; review?: Partial<ReviewResult>; coverage?: Partial<CoverageManifest> } = {}) =>
+    decideMergeRisk({
+      paths: { ...paths, ...over.paths },
+      review: { approved: true, ...over.review } as ReviewResult,
+      coverage: { ...coverage, ...over.coverage },
+    }).level;
 
-  it('is low only when paths, coverage and review are all clean', () => {
-    expect(decide()).toBe('low');
-    expect(decide({ paths: { eligible: false, reasons: ['x'] } })).toBe('human');
-    expect(decide({ missingPolicyFiles: ['a.md'] })).toBe('human');
-    expect(decide({ openThreads: 1 })).toBe('human'); // even a suggestion the approval gate ignores
-    for (const bad of [{ approved: false }, { verificationPending: true }, { qualityFilterPending: true },
-      { memoryProvenancePending: true }]) {
-      expect(decide({ review: { ...review, ...bad } as ReviewResult })).toBe('human');
+  it('keeps the path level when the review is clean', () => {
+    for (const l of [1, 2, 3] as const) expect(decide({ paths: { level: l } })).toBe(l);
+  });
+
+  it('is raised to 3 by the review', () => {
+    for (const review of [{ approved: false }, { approved: false, unresolvedReviewThreads: 1 }, { verificationPending: true }, { qualityFilterPending: true }]) {
+      expect(decide({ paths: { level: 1 }, review })).toBe(3);
     }
-    for (const bad of [{ scopeComplete: false }, { excludedPolicyCount: 1 }, { incrementalSince: 'sha' }]) {
-      expect(decide({ coverage: { ...coverage, ...bad } })).toBe('human');
-    }
+    expect(decide({ paths: { level: 1 }, coverage: { apiFileCapReached: true } })).toBe(3);
+    expect(decide({ paths: { level: 1 }, coverage: { discoveredCount: 1 } })).toBe(3);
+  });
+
+  it('needs every code file reviewed, but not every translation or image', () => {
+    expect(decide({ paths: { unreviewedCode: 1, plannedPending: 1 }, coverage: { pendingCount: 1 } })).toBe(3);
+    expect(decide({ paths: { plannedPending: 1 }, coverage: { pendingCount: 1 } })).toBe(2);
+    expect(decide({ paths: { plannedPending: 1 }, coverage: { pendingCount: 2 } })).toBe(3); // a review part failed later
+    expect(decide({ paths: { level: 1, plannedPending: 1 }, coverage: { pendingCount: 2 } })).toBe(1);
   });
 
   it('shows at most three reasons', () => {
-    expect(formatMergeRisk({ level: 'human', reasons: ['a', 'b', 'c', 'd', 'e'] }))
-      .toContain('a; b; c; and 2 more');
+    expect(formatMergeRisk({ level: 3, reasons: ['a', 'b', 'c', 'd', 'e'] })).toBe('🔴 **Risk 3**: needs human approval. a; b; c; and 2 more.');
   });
 });
 
@@ -86,9 +111,10 @@ describe('configuration', () => {
   });
 
   it('parses .donmerge risk, and rejects a malformed one instead of loosening it', async () => {
-    expect(validateDonmergeConfig({ risk: { low: ['docs/**'], human: ['x'] } }).risk).toEqual({ low: ['docs/**'], human: ['x'] });
+    const risk = { low: ['docs/**'], human: ['x'], max_lines: 200 };
+    expect(validateDonmergeConfig({ risk }).risk).toEqual(risk);
     const load = (yaml: string) => fetchDonmergeConfig('o', 'r', 't', async () => yaml, 'sha', true);
-    for (const yaml of ['risk: []', 'risk:\n  humans: [a]', 'risk:\n  human: docs']) {
+    for (const yaml of ['risk: []', 'risk:\n  humans: [a]', 'risk:\n  human: docs', 'risk:\n  max_lines: many', 'risk:\n  max_lines: 0']) {
       await expect(load(yaml)).rejects.toThrow('Invalid .donmerge field: risk');
     }
   });

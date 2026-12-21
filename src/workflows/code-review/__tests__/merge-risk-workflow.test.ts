@@ -9,6 +9,7 @@ vi.mock('cloudflare:workers', () => ({
 vi.mock('cloudflare:workflows', () => ({ NonRetryableError: class extends Error {} }));
 vi.mock('@cloudflare/sandbox', () => ({ getSandbox: vi.fn() }));
 vi.mock('@flue/cloudflare', () => ({ FlueRuntime: class {} }));
+vi.mock('../github-auth', async (original) => ({ ...(await original<object>()), resolveGitHubToken: async () => 't' }));
 
 const mockFetch = vi.fn();
 vi.stubGlobal('fetch', mockFetch);
@@ -74,6 +75,7 @@ const LABELS_ON = { DONMERGE_RISK_LABEL_REPOS: 'owner/repo' };
 const APPROVE_ON = { ...LABELS_ON, DONMERGE_AUTO_APPROVE_REPOS: 'owner/repo' };
 const doc = { filename: 'docs/a.md', patch: '@@ -1 +1 @@\n+x' };
 const src = { filename: 'src/a.ts', patch: '@@ -1 +1 @@\n+x' };
+const pay = { filename: 'src/payments/a.ts', patch: '@@ -1 +1 @@\n+x' };
 
 /** Runs the real workflow; only the model step is replaced. */
 async function run(env: Record<string, string>, params: Record<string, unknown> = {}, result: unknown = clean) {
@@ -98,63 +100,67 @@ async function run(env: Record<string, string>, params: Record<string, unknown> 
 beforeEach(() => vi.clearAllMocks());
 
 describe('merge-risk labels', () => {
-  it('labels a clean low-risk PR, says why, and does not approve while approval is off', async () => {
-    const gh = fakeGitHub({ files: [doc], labels: ['needs-human-review', 'bug'] });
+  it('labels an ordinary change risk 2, says why, and does not approve while approval is off', async () => {
+    const gh = fakeGitHub({ files: [doc, src], labels: ['risk-3', 'needs-human-review', 'bug'] });
     await run(LABELS_ON);
-    expect([...gh.labels].sort()).toEqual(['bug', 'low-risk']);
+    expect([...gh.labels].sort()).toEqual(['bug', 'risk-2']);
     expect(gh.posted).toHaveLength(1);
     expect(gh.posted[0].event).toBe('COMMENT');
-    expect(gh.posted[0].body).toContain('**Low risk**');
+    expect(gh.posted[0].body).toContain('**Risk 2**: no human approval needed');
   });
 
-  it('labels anything else for a human and replaces a previous low-risk', async () => {
-    const gh = fakeGitHub({ files: [doc, src], labels: ['low-risk'] });
+  it('labels a critical area risk 3, replaces the old labels and never approves', async () => {
+    const gh = fakeGitHub({ files: [src, pay], labels: ['low-risk', 'risk-1'] });
     await run(APPROVE_ON);
-    expect([...gh.labels]).toEqual(['needs-human-review']);
+    expect([...gh.labels]).toEqual(['risk-3']);
     expect(gh.posted[0].event).toBe('COMMENT');
-    expect(gh.posted[0].body).toContain('`src/a.ts`: outside the low-risk paths');
+    expect(gh.posted[0].body).toContain('**Risk 3**: needs human approval. payments (`src/payments/a.ts`)');
   });
 
   it('blocking findings on a docs PR need a human', async () => {
     const gh = fakeGitHub({ files: [doc] });
     await run(APPROVE_ON, {}, { ...clean, approved: false, criticalIssues: ['Leaks the production password in the published guide because it is printed verbatim'] });
-    expect([...gh.labels]).toEqual(['needs-human-review']);
+    expect([...gh.labels]).toEqual(['risk-3']);
     expect(gh.posted[0].event).toBe('REQUEST_CHANGES');
   });
 
   it('touches no label and no review state when the repo is not listed', async () => {
-    const gh = fakeGitHub({ files: [src], labels: ['low-risk'] });
+    const gh = fakeGitHub({ files: [src], labels: ['risk-1'] });
     await run({ DONMERGE_RISK_LABEL_REPOS: 'owner/other' });
-    expect([...gh.labels]).toEqual(['low-risk']);
-    expect(gh.posted[0].body).not.toContain('human review');
+    expect([...gh.labels]).toEqual(['risk-1']);
+    expect(gh.posted[0].body).not.toContain('Risk ');
     expect(mockFetch.mock.calls.some(([url]) => String(url).includes('/labels'))).toBe(false);
   });
 
-  it('really reviews low-risk candidates that would be skipped or excluded otherwise', async () => {
-    const files = [doc, { filename: 'lang/es/a.php', patch: '+x' }];
-    fakeGitHub({ files, donmerge: 'exclude: ["lang/**"]' });
-    const workflow = new CodeReviewWorkflow({} as never, { MAX_REVIEW_FILES: '50', ...LABELS_ON } as never) as never as {
-      prepareFiles(p: unknown): Promise<{ trivialSkip?: unknown; coverage: { reviewedCount: number; excludedPolicyCount: number } }>;
-    };
-    const automatic = { owner: 'owner', repo: 'repo', prNumber: 42, headSha: 'headsha', baseSha: 'basesha', baseBranch: 'main',
-      githubToken: 't', retrigger: false, explicitRequest: false, changedFilesCount: files.length };
-    const prepared = await workflow.prepareFiles(automatic);
-    expect(prepared.coverage).toMatchObject({ reviewedCount: 2, excludedPolicyCount: 0 });
-    fakeGitHub({ files: [doc] });
-    expect((await workflow.prepareFiles({ ...automatic, changedFilesCount: 1 })).trivialSkip).toBeUndefined();
+  it('labels a skipped docs-only PR risk 1 without spending a model call', async () => {
+    const gh = fakeGitHub({ files: [doc], labels: ['risk-3'] });
+    const review = await run(APPROVE_ON, { githubToken: undefined });
+    expect(review).not.toHaveBeenCalled();
+    expect([...gh.labels]).toEqual(['risk-1']);
+    expect(gh.posted).toEqual([]);
+  });
+
+  it('is risk 3 when a code file had no readable diff, but not for an image', async () => {
+    const unread = fakeGitHub({ files: [src, { filename: 'src/b.ts' }] });
+    await run(APPROVE_ON);
+    expect([...unread.labels]).toEqual(['risk-3']);
+    expect(unread.posted[0].body).toContain('not all of the code was reviewed');
+    const image = fakeGitHub({ files: [src, { filename: 'public/a.png' }] });
+    await run(APPROVE_ON);
+    expect([...image.labels]).toEqual(['risk-2']);
   });
 
   it('a failed review needs a human', async () => {
-    const gh = fakeGitHub({ files: [doc], labels: ['low-risk'] });
+    const gh = fakeGitHub({ files: [doc], labels: ['risk-1'] });
     await run(LABELS_ON, {}, new Error('model down'));
-    expect([...gh.labels]).toEqual(['needs-human-review']);
+    expect([...gh.labels]).toEqual(['risk-3']);
   });
 
   it('a clean focused question leaves the whole-PR verdict alone', async () => {
     const reviews: Review[] = [{ id: 1, state: 'APPROVED', commit_id: 'headsha', user: bot }];
-    const gh = fakeGitHub({ files: [doc, { ...doc, filename: 'docs/b.md' }], labels: ['low-risk'], reviews });
+    const gh = fakeGitHub({ files: [doc, { ...doc, filename: 'docs/b.md' }], labels: ['risk-1'], reviews });
     await run(APPROVE_ON, { focusFiles: ['docs/a.md'] });
-    expect([...gh.labels]).toEqual(['low-risk']);
+    expect([...gh.labels]).toEqual(['risk-1']);
     expect(gh.posted[0].event).toBe('COMMENT');
     expect(reviews[0].state).toBe('APPROVED');
   });
@@ -168,11 +174,11 @@ describe('merge-risk labels', () => {
 });
 
 describe('auto-approval', () => {
-  it('approves a clean low-risk PR once the repo is opted in', async () => {
+  it('approves a clean risk 1 or 2 PR once the repo is opted in', async () => {
     const gh = fakeGitHub({ files: [doc] });
     await run(APPROVE_ON);
     expect(gh.posted.map((r) => r.event)).toEqual(['APPROVE']);
-    expect([...gh.labels]).toEqual(['low-risk']);
+    expect([...gh.labels]).toEqual(['risk-1']);
   });
 
   it('falls back to a comment when GitHub refuses the approval', async () => {
@@ -197,17 +203,17 @@ describe('withdrawRiskVerdict', () => {
     { id: 3, state: 'APPROVED', commit_id: 'newer', user: bot },
   ];
 
-  it('dismisses only DonMerge approvals and keeps needs-human-review', async () => {
-    const gh = fakeGitHub({ labels: ['low-risk', 'needs-human-review'], reviews: reviews() });
+  it('dismisses only DonMerge approvals and keeps risk-3', async () => {
+    const gh = fakeGitHub({ labels: ['low-risk', 'risk-1', 'risk-2', 'risk-3'], reviews: reviews() });
     await withdrawRiskVerdict(pr);
-    expect([...gh.labels]).toEqual(['needs-human-review']);
+    expect([...gh.labels]).toEqual(['risk-3']);
     expect(gh.reviews.map((r) => r.state)).toEqual(['DISMISSED', 'APPROVED', 'DISMISSED']);
   });
 
   it('does not touch the verdict of a newer head', async () => {
-    const gh = fakeGitHub({ labels: ['low-risk'], reviews: reviews(), head: 'newer' });
+    const gh = fakeGitHub({ labels: ['risk-1'], reviews: reviews(), head: 'newer' });
     await withdrawRiskVerdict(pr);
-    expect([...gh.labels]).toEqual(['low-risk']);
+    expect([...gh.labels]).toEqual(['risk-1']);
     expect(gh.reviews.map((r) => r.state)).toEqual(['DISMISSED', 'APPROVED', 'APPROVED']);
   });
 });

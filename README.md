@@ -91,26 +91,50 @@ DonMerge installs as a GitHub App and automatically reviews PRs in configured re
 
 #### Merge-risk labels
 
-For repositories in `DONMERGE_RISK_LABEL_REPOS`, every review ends with one of two labels, and the review body says why:
+For repositories in `DONMERGE_RISK_LABEL_REPOS`, every PR gets one label, and the review body says why:
 
-- **`low-risk`**: every changed file is on the low-risk list, DonMerge reviewed all of them in this run, and nothing blocking, unconfirmed or unresolved is left.
-- **`needs-human-review`**: everything else, including reviews that fail or are skipped.
+| Label | Meaning | Human approval |
+|---|---|---|
+| `risk-1` | Only docs, tests, translations, styles, images or purely visual template edits | Not needed |
+| `risk-2` | Ordinary code change, reviewed in full with nothing blocking | Not needed |
+| `risk-3` | See below | **Needed** |
 
-The built-in low-risk list is documentation, tests, translations and stylesheets. Dependencies, CI/deployment, migrations, configuration, agent instructions (including files listed as `skills`) and deleted files always need a human. A repository can adjust the rest in `.donmerge`, which is read from the destination branch, so a PR cannot relax its own rules:
+A PR is `risk-3` when any of these is true:
+
+- **Size**: more than 400 changed lines of code. Docs, tests, translations and visual edits do not count.
+- **Money**: payments, billing, invoices, refunds, checkout.
+- **Access**: authentication, permissions, policies, security middleware.
+- **Data**: database migrations, SQL.
+- **Deployment**: CI, Docker, deploy scripts, dependencies, `.env` files, session/CORS/database config.
+- **The reviewer itself**: `.donmerge`, `AGENTS.md`, `CLAUDE.md` and files listed as `skills`.
+- **The review**: it found a blocker, left one unresolved or unconfirmed, failed, or could not read all the code.
+
+A `.vue` or `.blade.php` edit is visual only when what remains after removing classes, styles, layout tags and static text is identical. A new condition, handler, link or field, or a class that hides something, makes it code.
+
+The rules come from 720 PRs merged over ten weeks in a production Laravel/Vue repository, with later fixes traced back to the PR that introduced the bug (77 did):
+
+| | PRs | Caused a later fix |
+|---|---|---|
+| `risk-1` | 81 | 0 |
+| `risk-2` | 305 | 18 (6%) |
+| `risk-3` | 334 | 59 (18%) |
+
+PRs over 400 lines were 27% of the total and caused 68% of the traced bugs. Small changes to payments, access or migrations rarely broke; they are `risk-3` because a mistake there is expensive. The table scores paths and size only, not the review, and tracing is approximate: it misses bugs fixed by adding lines only.
+
+A repository can adjust the rules in `.donmerge`, which is read from the destination branch, so a PR cannot relax its own:
 
 ```yaml
 risk:
-  low:                 # replaces the built-in list
-    - "docs/**"
-    - "tests/**"
+  human:               # always risk 3, e.g. the core of the product
+    - "app/Domain/Booking/**"
+  low:                 # also risk 1, on top of the built-in list
     - "resources/views/marketing/**"
-  human:               # always needs a person, on top of the built-in rules
-    - "docs/legal/**"
+  max_lines: 400       # changed lines of code before a PR is risk 3
 ```
 
-Low-risk candidates always get a full review: the trivial skip, the incremental shortcut and `.donmerge` excludes do not apply to them. A new push removes `low-risk` immediately, before the debounced review runs. DonMerge owns both labels and recalculates them on each run, so a label changed by hand does not stick.
+Files matched by `exclude` count as risk 1 unless they are dependencies, deployment files or reviewer instructions. A new push removes `risk-1` and `risk-2` immediately, before the debounced review runs. DonMerge owns these labels and recalculates them on each run, so a label changed by hand does not stick.
 
-With `DONMERGE_AUTO_APPROVE_REPOS` set, a `low-risk` PR also gets an approving review, dismissed on the next push. It is off by default. GitHub only counts reviews from accounts with write access towards required approvals; reports suggest an App needs `Contents: write` for that, so verify it on your repository first.
+With `DONMERGE_AUTO_APPROVE_REPOS` set, a reviewed `risk-1` or `risk-2` PR also gets an approving review, dismissed on the next push. It is off by default. GitHub only counts reviews from accounts with write access towards required approvals; reports suggest an App needs `Contents: write` for that, so verify it on your repository first.
 
 #### Incremental review state
 
@@ -269,7 +293,7 @@ Key variables:
 | `DONMERGE_INCREMENTAL_REVIEW` | No | `false` disables incremental re-reviews (default on). See [Cost controls](#cost-controls-automatic-reviews). |
 | `DONMERGE_SKIP_TRIVIAL` | No | `false` reviews docs/lockfile-only PRs like any other (default: skip with a neutral check). See [Cost controls](#cost-controls-automatic-reviews). |
 | `DONMERGE_RISK_LABEL_REPOS` | No | Comma-separated `owner/repo` list that gets merge-risk labels (default: none). See [Merge-risk labels](#merge-risk-labels). |
-| `DONMERGE_AUTO_APPROVE_REPOS` | No | Subset of the above where low-risk PRs are also approved (default: none). |
+| `DONMERGE_AUTO_APPROVE_REPOS` | No | Subset of the above where risk 1 and 2 PRs are also approved (default: none). |
 | `GITHUB_WEBHOOK_SECRET` | Webhook mode | Webhook signature validation |
 | `GITHUB_APP_ID` | Webhook mode | GitHub App ID |
 | `GITHUB_APP_PRIVATE_KEY` | Webhook mode | GitHub App private key (PEM) |

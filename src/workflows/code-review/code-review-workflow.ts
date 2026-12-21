@@ -302,7 +302,7 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
           activePrData.githubToken
         );
         // checkRunId 0 = base branch not reviewed for this repo: not ours to label.
-        if (labelRisk && activePrData.checkRunId) await applyRiskLabel(riskTarget(activePrData), 'human');
+        if (labelRisk && activePrData.checkRunId) await applyRiskLabel(riskTarget(activePrData), 3);
         await (processorStub as any).updateFromWorkflow({
           state: 'complete',
           completedAt: new Date().toISOString(),
@@ -345,8 +345,13 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
           const missing = (preparedFiles.donmerge?.skillErrors ?? []).map(([path]) => path);
           await completeCheckRunNeutral(owner, repo, checkRunId, title, summary,
             missing.length ? `${text}\n\n${formatMissingPolicyFiles(missing)}` : text, githubToken);
-          // Low-risk candidates never take this shortcut (see prepareFiles).
-          if (labelRisk) await applyRiskLabel(riskTarget(activePrData), 'human');
+          // Trivial files have no code to review; an unchanged PR was reviewed
+          // clean and in full. Either way the paths alone set the level.
+          if (labelRisk) {
+            const { pathRisk: paths, coverage } = preparedFiles;
+            const level = paths ? decideMergeRisk({ paths, review: { approved: true }, coverage }).level : 3;
+            await applyRiskLabel(riskTarget(activePrData), level);
+          }
         });
         await (processorStub as any).updateFromWorkflow({
           state: 'complete',
@@ -472,7 +477,7 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
       // leaves the label to its successor.
       if (ownedRun === true && prData && !prData.focusFiles?.length && code !== ErrorCode.PR_CHANGED &&
           riskLabelsEnabled(this.env, prData.owner, prData.repo)) {
-        await applyRiskLabel(riskTarget(prData), 'human');
+        await applyRiskLabel(riskTarget(prData), 3);
       }
 
       // Re-throw so the Workflows platform marks the instance as failed
@@ -696,20 +701,38 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
       throw new Error(`[POLICY_UNAVAILABLE] ${reason}`);
     }
 
-    // Judged on the FULL file list, never the incremental or focused subset. A
-    // low-risk candidate is about to go without a human, so it gets a complete
-    // review: no trivial skip, no policy excludes, no incremental shortcut.
-    const pathRisk = riskLabelsEnabled(this.env, owner, repo)
-      ? assessPathRisk(discovery.files, config?.risk, config?.skills?.map((skill) => skill.path))
+    const isExcluded = (path: string) => {
+      const excludePatterns = donmergeResolved?.config.exclude ?? [];
+      const includePatterns = donmergeResolved?.config.include ?? [];
+      if (excludePatterns.length === 0) return false;
+      try {
+        return shouldExcludeFile(path, excludePatterns, includePatterns);
+      } catch (error) {
+        console.warn('[donmerge] File filtering failed, treating file as included:', error);
+        return false;
+      }
+    };
+
+    // Judged on the FULL file list, never the incremental or focused subset.
+    const assessed = riskLabelsEnabled(this.env, owner, repo)
+      ? assessPathRisk(discovery.files, {
+          config: config?.risk,
+          policyPaths: config?.skills?.map((skill) => skill.path),
+          isExcluded,
+        })
       : undefined;
-    const lowRiskCandidate = pathRisk?.eligible === true;
+    const toPathRisk = (unreviewed: string[], plannedPending: number): PathRisk | undefined => assessed && {
+      level: assessed.level,
+      reasons: assessed.reasons,
+      unreviewedCode: unreviewed.filter((path) => assessed.codeFiles.includes(path)).length,
+      plannedPending,
+    };
 
     // ── Cost control: trivial change sets ──────────────────────────────────
     // Docs/lockfile-only PRs get no LLM pass. Explicit human requests
     // (comment/focus/instruction/Push API) always review.
     if (
       this.env.DONMERGE_SKIP_TRIVIAL !== 'false' &&
-      !lowRiskCandidate &&
       !prData.explicitRequest &&
       !discovery.files.some(file =>
         ['AGENTS.md', 'CLAUDE.md', '.cursorrules', 'CONTRIBUTING.md', 'DEVELOPMENT.md', '.donmerge'].includes(file.filename) ||
@@ -741,6 +764,7 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
           apiFileCapReached: discovery.apiFileCapReached,
         }),
         trivialSkip: { fileCount: discovery.files.length },
+        pathRisk: toPathRisk([], 0),
       };
     }
 
@@ -755,7 +779,6 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
     if (
       prData.retrigger &&
       !prData.explicitRequest &&
-      !lowRiskCandidate &&
       !donmergeResolved?.skillsErrors.size &&
       this.env.DONMERGE_INCREMENTAL_REVIEW !== 'false' &&
       this.env.DB
@@ -810,6 +833,7 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
               ),
               incrementalSince: state.lastReviewedSha,
               noChangesSinceReview: true,
+              pathRisk: toPathRisk([], 0),
             };
           }
           if (between.usable && between.files.length > 0) {
@@ -840,17 +864,7 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
     const plan = planReviewFiles({
       discovered,
       focusFiles: prData.focusFiles,
-      isExcluded: (path) => {
-        const excludePatterns = donmergeResolved?.config.exclude ?? [];
-        const includePatterns = donmergeResolved?.config.include ?? [];
-        if (excludePatterns.length === 0 || lowRiskCandidate) return false;
-        try {
-          return shouldExcludeFile(path, excludePatterns, includePatterns);
-        } catch (error) {
-          console.warn('[donmerge] File filtering failed, treating file as included:', error);
-          return false;
-        }
-      },
+      isExcluded,
       maxFiles,
       diffCharBudget: DEFAULT_DIFF_CHAR_BUDGET,
       maxChunks: parseMaxReviewChunks(this.env.DONMERGE_MAX_REVIEW_CHUNKS),
@@ -893,7 +907,7 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
 
     // Fetch previous comments if retrigger (or if this run may vouch for the PR)
     let activePreviousComments: PreviousComment[] = [];
-    if (prData.retrigger || lowRiskCandidate) {
+    if (prData.retrigger || (assessed && assessed.level < 3)) {
       const previousComments = await fetchPreviousDonMergeComments(owner, repo, prNumber, githubToken);
       activePreviousComments = previousComments.filter((comment) => !comment.resolved);
       console.log('Found previous comments', { count: activePreviousComments.length });
@@ -914,7 +928,10 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
       })),
       coverage,
       incrementalSince,
-      pathRisk,
+      pathRisk: toPathRisk(
+        plan.entries.filter((entry) => entry.status === 'pending-budget' || entry.status === 'no-patch').map((entry) => entry.path),
+        coverage.pendingCount
+      ),
       reviewChunks: plan.chunks.map((chunk) => chunk.map((file) => file.filename)),
     };
   }
@@ -1524,11 +1541,9 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
           paths: preparedFiles.pathRisk,
           review: gated.review,
           coverage: preparedFiles.coverage,
-          missingPolicyFiles,
-          openThreads: outstandingComments.length,
         })
       : undefined;
-    const approve = mergeRisk?.level === 'low' && autoApproveEnabled(this.env, owner, repo);
+    const approve = mergeRisk !== undefined && mergeRisk.level < 3 && autoApproveEnabled(this.env, owner, repo);
 
     const reviewNotes = [
       ...(mergeRisk ? [formatMergeRisk(mergeRisk)] : []),
