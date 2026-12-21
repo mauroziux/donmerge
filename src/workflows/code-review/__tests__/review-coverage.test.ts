@@ -17,6 +17,10 @@ import {
   planReviewFiles,
   buildCoverageManifest,
   coverageReportText,
+  fileReviewPriority,
+  markFilesUnreviewed,
+  partialScopeSummaryNote,
+  prioritizeFiles,
   type DiscoveredFile,
 } from '../review-coverage';
 
@@ -349,5 +353,127 @@ describe('incremental reviews (cost control)', () => {
     const text = coverageReportText(buildCoverageManifest(plan, incrementalCtx));
     expect(text.indexOf('Incremental review')).toBeLessThan(text.indexOf('Coverage: partial'));
     expect(text).toContain('does not certify');
+  });
+});
+
+// ── Priority ordering, chunking, honest summaries ──────────────────────────
+
+describe('fileReviewPriority', () => {
+  it.each([
+    ['app/Http/Controllers/Aima/AimaWebChatController.php', 0],
+    ['app/Http/Middleware/VerifyAimaEventSignature.php', 0],
+    ['database/migrations/2026_12_09_create_chats.php', 0],
+    ['routes/api.php', 0],
+    ['config/services.php', 0],
+    ['public/chat.js', 0],
+    ['.github/workflows/deploy.yml', 0],
+    ['app/Domain/Aima/Services/AimaWebChat.php', 1],
+    ['src/workflows/code-review/review-coverage.ts', 1],
+    ['resources/js/inertia/pages/aima/Chats.vue', 2],
+    ['resources/js/components/AuthorAvatar.vue', 2],
+    ['tests/Feature/Teo/TeoChangeSettingProposalTest.php', 3],
+    ['src/__tests__/foo.test.ts', 3],
+    ['tests/Fixtures/teo-link-targets.json', 3],
+    ['lang/en/aima-chat.php', 4],
+    ['docs/adr/011.md', 4],
+    ['resources/css/site.css', 4],
+    ['public/js/app.min.js', 4],
+  ])('%s → tier %i', (path, tier) => {
+    expect(fileReviewPriority(path)).toBe(tier);
+  });
+
+  it('sorts stably by tier', () => {
+    const files = ['tests/A.test.ts', 'resources/js/B.vue', 'app/C.php', 'app/Http/Controllers/D.php', 'app/E.php']
+      .map((filename) => ({ filename }));
+    expect(prioritizeFiles(files).map((f) => f.filename)).toEqual([
+      'app/Http/Controllers/D.php', 'app/C.php', 'app/E.php', 'resources/js/B.vue', 'tests/A.test.ts',
+    ]);
+  });
+});
+
+describe('planReviewFiles — priority and chunks', () => {
+  it('spends the budget on the riskiest files first', () => {
+    // Vue page first in GitHub order, controller last: the controller must win.
+    const plan = planReviewFiles({
+      discovered: [file('resources/js/Big.vue', 300), file('tests/BigTest.php', 300), file('app/Http/Controllers/X.php', 300)],
+      isExcluded: NO_EXCLUDE,
+      maxFiles: 50,
+      diffCharBudget: 400,
+    });
+    expect(plan.selected.map((f) => f.filename)).toEqual(['app/Http/Controllers/X.php']);
+    expect(plan.entries.find((e) => e.path === 'resources/js/Big.vue')?.status).toBe('pending-budget');
+  });
+
+  it('can keep GitHub order when prioritization is off', () => {
+    const plan = planReviewFiles({
+      discovered: [file('resources/js/Big.vue', 300), file('app/Http/Controllers/X.php', 300)],
+      isExcluded: NO_EXCLUDE,
+      maxFiles: 50,
+      diffCharBudget: 400,
+      prioritize: false,
+    });
+    expect(plan.selected.map((f) => f.filename)).toEqual(['resources/js/Big.vue']);
+  });
+
+  it('packs files into up to maxChunks prompt-sized chunks', () => {
+    const discovered = Array.from({ length: 7 }, (_, i) => file(`app/F${i}.php`, 300));
+    const plan = planReviewFiles({ discovered, isExcluded: NO_EXCLUDE, maxFiles: 50, diffCharBudget: 700, maxChunks: 3 });
+    expect(plan.chunks.map((c) => c.length)).toEqual([2, 2, 2]);
+    expect(plan.selected).toHaveLength(6);
+    expect(plan.chunks.every((chunk) => chunk.reduce((n, f) => n + f.filename.length + f.patch!.length + 8, 0) <= 700)).toBe(true);
+    const pending = plan.entries.filter((e) => e.status === 'pending-budget');
+    expect(pending).toHaveLength(1);
+    expect(pending[0].reason).toContain('× 3 chunks');
+    expect(plan.diffTruncated).toBe(true);
+  });
+
+  it('fills an earlier chunk with a small file that still fits (first fit)', () => {
+    const plan = planReviewFiles({
+      discovered: [file('app/A.php', 500), file('app/B.php', 500), file('app/C.php', 50)],
+      isExcluded: NO_EXCLUDE,
+      maxFiles: 50,
+      diffCharBudget: 650,
+      maxChunks: 2,
+    });
+    expect(plan.chunks.map((c) => c.map((f) => f.filename))).toEqual([['app/A.php', 'app/C.php'], ['app/B.php']]);
+  });
+
+  it('applies maxFiles per chunk', () => {
+    const discovered = Array.from({ length: 5 }, (_, i) => file(`app/F${i}.php`));
+    const plan = planReviewFiles({ discovered, isExcluded: NO_EXCLUDE, maxFiles: 2, diffCharBudget: DEFAULT_DIFF_CHAR_BUDGET, maxChunks: 2 });
+    expect(plan.chunks.map((c) => c.length)).toEqual([2, 2]);
+    expect(plan.entries.find((e) => e.status === 'pending-budget')?.reason).toContain('max file budget');
+    expect(plan.diffTruncated).toBe(false);
+  });
+
+  it('keeps a single chunk by default', () => {
+    const plan = planReviewFiles({ discovered: [file('a.ts'), file('b.ts')], isExcluded: NO_EXCLUDE, ...BIG_BUDGET });
+    expect(plan.chunks).toHaveLength(1);
+  });
+});
+
+describe('markFilesUnreviewed / partialScopeSummaryNote', () => {
+  const ctx = { headSha: 'h', changedFilesCount: 3, apiFileCapReached: false };
+
+  it('moves files of a skipped chunk to pending and breaks full coverage', () => {
+    const plan = planReviewFiles({ discovered: [file('a.ts'), file('b.ts'), file('c.ts')], isExcluded: NO_EXCLUDE, ...BIG_BUDGET });
+    const full = buildCoverageManifest(plan, ctx);
+    expect(full.scopeComplete).toBe(true);
+    expect(partialScopeSummaryNote(full)).toBeUndefined();
+
+    const partial = markFilesUnreviewed(full, ['b.ts', 'c.ts'], 'review time budget reached');
+    expect(partial.scopeComplete).toBe(false);
+    expect(partial.reviewedCount).toBe(1);
+    expect(partial.pendingCount).toBe(2);
+    expect(partial.pending[0]).toEqual({ path: 'b.ts', status: 'pending-budget', reason: 'review time budget reached' });
+    expect(partialScopeSummaryNote(partial)).toContain('1 of 3 changed file(s) reached the model');
+    expect(coverageReportText(partial)).toContain('review time budget reached');
+  });
+
+  it('does not warn when only repo-policy excludes are missing', () => {
+    const plan = planReviewFiles({ discovered: [file('a.ts'), file('lang/en.php')], isExcluded: (p) => p.startsWith('lang/'), ...BIG_BUDGET });
+    const manifest = buildCoverageManifest(plan, { ...ctx, changedFilesCount: 2 });
+    expect(manifest.scopeComplete).toBe(false);
+    expect(partialScopeSummaryNote(manifest)).toBeUndefined();
   });
 });

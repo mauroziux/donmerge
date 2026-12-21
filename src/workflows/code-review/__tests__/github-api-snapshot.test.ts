@@ -20,6 +20,8 @@ import {
   fetchRepoContext,
   fetchRepoFile,
   resolveFixedComments,
+  withdrawnReplyBody,
+  WITHDRAWN_REPLY_MARKER,
   parseOldSideRanges,
   parseNewSideRanges,
   fetchChangedRangesSince,
@@ -88,6 +90,20 @@ describe('resolveFixedComments', () => {
     expect(replyUrl).toContain('/pulls/9/comments');
     expect(JSON.parse(replyInit.body)).toMatchObject({ in_reply_to: 21 });
     expect(JSON.parse(replyInit.body).body).toContain('abcdef1');
+  });
+
+  it('uses a custom reply body for withdrawn threads', async () => {
+    mockFetch.mockImplementation(async (url: string) =>
+      url.endsWith('/graphql') ? resolvedThread() : jsonResponse({ id: 99 })
+    );
+    await resolveFixedComments('owner', 'repo', 9, [comment], 'abcdef1234', 'token', async () => true,
+      () => withdrawnReplyBody('abcdef1234', 'validate() rejects it; ping @mauroziux'));
+    const body = JSON.parse(mockFetch.mock.calls[1][1].body).body as string;
+    expect(body.startsWith(WITHDRAWN_REPLY_MARKER)).toBe(true);
+    expect(body).toContain('abcdef1');
+    expect(body).toContain('validate() rejects it');
+    // never pings anyone
+    expect(body).not.toMatch(/@mauroziux/);
   });
 
   it('does not report or acknowledge a thread GitHub did not resolve', async () => {

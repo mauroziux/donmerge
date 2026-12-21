@@ -47,6 +47,7 @@ import {
   supersedeBaseChangedReviews,
   updatePRDescription,
   resolveFixedComments,
+  withdrawnReplyBody,
   fetchChangedRangesSince,
   dismissStaleChangeRequests,
   type ChangedFileRanges,
@@ -56,7 +57,7 @@ import { incrementalDiffTouchesAnchor, isVerifiedResolution, selectClaimedResolu
 import { resolveGitHubToken } from './github-auth';
 import { buildCurrentIssues, type IssueBuilderContext } from './issue-builder';
 import { matchCurrentFindingsToStored } from './issue-matcher';
-import { transitionToFixed, transitionToNew, transitionToOpen, transitionToReintroduced } from './issue-lifecycle';
+import { transitionToDismissed, transitionToFixed, transitionToNew, transitionToOpen, transitionToReintroduced } from './issue-lifecycle';
 import { applyApprovalGate } from './approval-gate';
 import { parseModelConfig, getRepoConfig, classifyError } from './utils';
 import { buildReviewPrompt } from './prompts';
@@ -90,12 +91,15 @@ import { AllModelsFailedError, runReviewModels, DEFAULT_REVIEW_TOTAL_BUDGET_MS }
 import { PrHeadChangedError } from './review-snapshot';
 import { ErrorCode } from './error-codes';
 import { assessPrRisk, shouldRunSecondPass } from './review-risk';
-import { mergeSecondPass, verifyReviewResult } from './finding-verifier';
+import { mergeSecondPass, reverifyPriorThreads, verifyReviewResult, type FileContent, type WithdrawnThread } from './finding-verifier';
+import { chunkDiffText, parseMaxReviewChunks, reviewScopeNote, runChunkedReview } from './review-chunks';
 import { getReviewState, recordReviewState } from './review-state';
 import { isTrivialChangeSet } from './trivial-pr';
 import {
   DEFAULT_DIFF_CHAR_BUDGET,
   buildCoverageManifest,
+  markFilesUnreviewed,
+  partialScopeSummaryNote,
   planReviewFiles,
   type CoverageManifest,
 } from './review-coverage';
@@ -200,12 +204,22 @@ interface PreparedFiles {
   noChangesSinceReview?: boolean;
   /** Set on incremental re-reviews: diff covers commits since this SHA. */
   incrementalSince?: string;
+  /**
+   * Reviewed filenames split into prompt-sized parts (one model pass each).
+   * Absent on runs planned before chunking existed: one part, all files.
+   */
+  reviewChunks?: string[][];
 }
 
 interface LlmReviewResult {
   preparedFiles: PreparedFiles;
   result: ReviewResult;
+  /** Prior DonMerge threads re-verification refuted on the current code. */
+  withdrawnThreads?: WithdrawnThread[];
 }
+
+/** Run budget kept free for finding verification after the last review part. */
+const VERIFICATION_RESERVE_MS = 8 * 60_000;
 
 // ── Env type for the workflow ────────────────────────────────────────────────
 
@@ -735,6 +749,7 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
               coverage: buildCoverageManifest(
                 {
                   selected: [],
+                  chunks: [],
                   entries: [],
                   focusNoMatch: false,
                   focused: false,
@@ -793,6 +808,7 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
       },
       maxFiles,
       diffCharBudget: DEFAULT_DIFF_CHAR_BUDGET,
+      maxChunks: parseMaxReviewChunks(this.env.DONMERGE_MAX_REVIEW_CHUNKS),
     });
 
     const coverage = buildCoverageManifest(plan, {
@@ -853,6 +869,7 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
       })),
       coverage,
       incrementalSince,
+      reviewChunks: plan.chunks.map((chunk) => chunk.map((file) => file.filename)),
     };
   }
 
@@ -932,46 +949,6 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
         fallbackModel,
       });
 
-      // Optional host-side file context (plan 003-U1): full reviewed files at
-      // head as untrusted data, so the model can check guards/callers the
-      // diff hides. Budgeted; off by default (DONMERGE_FILE_CONTEXT).
-      let fileContents: Array<{ path: string; content: string }> | undefined;
-      if (this.env.DONMERGE_FILE_CONTEXT === 'true') {
-        fileContents = await fetchFileContentsAtRef(
-          prData.owner,
-          prData.repo,
-          preparedFiles.filePatches.map((f) => f.filename),
-          prData.headSha,
-          prData.githubToken,
-          { maxFiles: 8, maxCharsPerFile: 20_000, maxCharsTotal: 60_000 }
-        );
-        console.log('[file-context] loaded full files at head', {
-          count: fileContents.length,
-        });
-      }
-
-      const prompt = buildReviewPrompt(
-        {
-          owner: prData.owner,
-          repo: prData.repo,
-          prNumber: prData.prNumber,
-          prTitle: prData.prTitle,
-          prBody: prData.prBody,
-          retrigger: prData.retrigger,
-          instruction: prData.instruction,
-          previousComments: activePreviousComments,
-          diffText,
-          repoContext,
-          incrementalSince: preparedFiles.incrementalSince,
-        },
-        {
-          donmergeResolved,
-          memoryContext,
-          adversarial: this.env.DONMERGE_ADVERSARIAL_PROMPT === 'true',
-          fileContents,
-        }
-      );
-
       const promptErrorHint =
         'Your previous response was invalid. Produce valid JSON matching the schema. ' +
         'Ensure `summary` is present and 1-2 sentences. Ensure `prSummary` includes overview, keyChanges (non-empty), codeQuality, testingNotes, riskAssessment. ' +
@@ -988,31 +965,47 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
         : DEFAULT_REVIEW_TOTAL_BUDGET_MS;
       const deadlineMs = Date.now() + totalBudgetMs;
 
-      let result = await runReviewModels({
-        flue,
-        prompt,
-        promptErrorHint,
-        models,
-        activePreviousComments,
-        severityOverrides: donmergeResolved?.config.severity,
-        patternWeights,
-        deadlineMs,
-      });
+      // Large PRs are split into prompt-sized parts (riskiest files first,
+      // see planReviewFiles); one model pass per part, merged afterwards.
+      const patchByName = new Map(preparedFiles.filePatches.map((file) => [file.filename, file]));
+      const chunks: FilePatch[][] = (preparedFiles.reviewChunks?.length
+        ? preparedFiles.reviewChunks.map((names) =>
+            names.map((name) => patchByName.get(name)).filter((file): file is FilePatch => Boolean(file)))
+        : [preparedFiles.filePatches]
+      ).filter((chunk) => chunk.length > 0);
+      if (chunks.length === 0) chunks.push(preparedFiles.filePatches);
+      const coverage = preparedFiles.coverage;
+      const unreviewedCount = coverage
+        ? coverage.pendingCount + coverage.focusedOutCount + coverage.excludedPolicyCount
+        : 0;
+      const chunkFileSets = chunks.map((chunk) => new Set(chunk.map((file) => file.filename)));
+      const allChunked = new Set(chunks.flat().map((file) => file.filename));
 
-      // ── Adaptive depth (plan 003), feature-flagged OFF by default ──
-      const risk = assessPrRisk(preparedFiles.filePatches);
-      console.log('[risk] assessed', { level: risk.level, reasons: risk.reasons });
+      // Optional host-side file context (plan 003-U1): full reviewed files at
+      // head as untrusted data, so the model can check guards/callers the
+      // diff hides. Budgeted per part; off by default (DONMERGE_FILE_CONTEXT).
+      const loadFileContext = async (paths: string[]) => {
+        if (this.env.DONMERGE_FILE_CONTEXT !== 'true') return undefined;
+        const loaded = await fetchFileContentsAtRef(
+          prData.owner,
+          prData.repo,
+          paths,
+          prData.headSha,
+          prData.githubToken,
+          { maxFiles: 8, maxCharsPerFile: 20_000, maxCharsTotal: 60_000 }
+        );
+        console.log('[file-context] loaded full files at head', { count: loaded.length });
+        return loaded;
+      };
 
-      // High-risk + clean first pass → independent second search that has not
-      // seen the first pass's reasoning. Unknown risk never downgrades.
-      if (
-        this.env.DONMERGE_SECOND_PASS === 'true' &&
-        shouldRunSecondPass(risk, hasBlockingFindings(result))
-      ) {
-        console.log('[second-pass] high-risk change reviewed clean; running independent pass', {
-          reasons: risk.reasons,
-        });
-        const secondPrompt = buildReviewPrompt(
+      const buildChunkPrompt = async (index: number, extra?: { secondPass?: boolean }) => {
+        const chunk = chunks[index];
+        const files = chunkFileSets[index];
+        // Prior comments go to the part holding their file; the rest to part 1
+        // so the model still knows they exist.
+        const previousComments = activePreviousComments.filter((comment) =>
+          files.has(comment.path) || (index === 0 && !allChunked.has(comment.path)));
+        return buildReviewPrompt(
           {
             owner: prData.owner,
             repo: prData.repo,
@@ -1021,21 +1014,83 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
             prBody: prData.prBody,
             retrigger: prData.retrigger,
             instruction: prData.instruction,
-            previousComments: activePreviousComments,
-            diffText,
+            previousComments,
+            diffText: chunks.length === 1 ? diffText : chunkDiffText(chunk),
             repoContext,
+            incrementalSince: extra?.secondPass ? undefined : preparedFiles.incrementalSince,
+            scopeNote: reviewScopeNote({
+              chunkIndex: index,
+              chunkCount: chunks.length,
+              otherReviewedFiles: chunks.flatMap((other, i) => (i === index ? [] : other.map((file) => file.filename))),
+              unreviewedCount,
+            }),
           },
           {
             donmergeResolved,
             memoryContext,
-            secondPass: true,
+            secondPass: extra?.secondPass,
             adversarial: this.env.DONMERGE_ADVERSARIAL_PROMPT === 'true',
-            fileContents,
+            fileContents: await loadFileContext(chunk.map((file) => file.filename)),
           }
         );
+      };
+
+      // Leave room for verification after the last part.
+      const verifyEnabled = this.env.DONMERGE_VERIFY_FINDINGS === 'true';
+      const chunked = await runChunkedReview({
+        chunkCount: chunks.length,
+        deadlineMs: verifyEnabled ? deadlineMs - VERIFICATION_RESERVE_MS : deadlineMs,
+        runChunk: async (index) => runReviewModels({
+          flue,
+          prompt: await buildChunkPrompt(index),
+          promptErrorHint,
+          models,
+          activePreviousComments,
+          severityOverrides: donmergeResolved?.config.severity,
+          patternWeights,
+          deadlineMs,
+        }),
+      });
+      let result = chunked.result;
+      if (chunks.length > 1) {
+        console.log('[chunks] chunked review finished', {
+          chunks: chunks.length,
+          reviewed: chunked.reviewedChunks.length,
+          skipped: chunked.skippedChunks,
+        });
+      }
+
+      // Parts that never ran: their files were not reviewed. Say so in the
+      // coverage (never clean) and keep them out of anchor/resolution scope.
+      if (chunked.skippedChunks.length > 0) {
+        const skippedPaths = chunked.skippedChunks.flatMap(({ index }) => chunks[index].map((file) => file.filename));
+        const skippedSet = new Set(skippedPaths);
+        const reason = chunked.skippedChunks[0].reason;
+        preparedFiles = {
+          ...preparedFiles,
+          filePatches: preparedFiles.filePatches.filter((file) => !skippedSet.has(file.filename)),
+          coverage: markFilesUnreviewed(preparedFiles.coverage, skippedPaths, reason),
+          reviewChunks: chunked.reviewedChunks.map((index) => chunks[index].map((file) => file.filename)),
+        };
+      }
+
+      // ── Adaptive depth (plan 003), feature-flagged OFF by default ──
+      const risk = assessPrRisk(preparedFiles.filePatches);
+      console.log('[risk] assessed', { level: risk.level, reasons: risk.reasons });
+
+      // High-risk + clean first pass → independent second search that has not
+      // seen the first pass's reasoning. Unknown risk never downgrades. On a
+      // chunked PR it re-reads the riskiest part (part 1).
+      if (
+        this.env.DONMERGE_SECOND_PASS === 'true' &&
+        shouldRunSecondPass(risk, hasBlockingFindings(result))
+      ) {
+        console.log('[second-pass] high-risk change reviewed clean; running independent pass', {
+          reasons: risk.reasons,
+        });
         const second = await runReviewModels({
           flue,
-          prompt: secondPrompt,
+          prompt: await buildChunkPrompt(0, { secondPass: true }),
           promptErrorHint,
           models,
           activePreviousComments,
@@ -1046,17 +1101,48 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
         result = mergeSecondPass(result, second);
       }
 
-      // Independent verification: attempt to REFUTE every critical finding.
-      // Only `supported` findings survive to publish; withheld ones are
-      // reported as unverified limitations, never silently dropped.
-      if (this.env.DONMERGE_VERIFY_FINDINGS === 'true') {
+      // Independent verification: try to REFUTE every finding with the full
+      // file at head (callee bodies, docblocks, upstream filters). Critical
+      // findings survive only when `supported`; refuted suggestions are
+      // dropped. Withheld criticals are reported, never silently dropped.
+      let withdrawnThreads: WithdrawnThread[] = [];
+      if (verifyEnabled) {
+        const promptFn = (p: string, opts: unknown) =>
+          flue.client.prompt(p, opts as never) as Promise<string>;
+        const reviewedPaths = new Set(preparedFiles.filePatches.map((file) => file.filename));
+        const reraised = (comment: PreviousComment) => result.lineComments.some((current) =>
+          current.path === comment.path &&
+          ((comment.ruleId && current.ruleId === comment.ruleId) ||
+            (comment.issueKey && current.issueKey === comment.issueKey)));
+        const priorThreads = activePreviousComments.filter((comment) =>
+          !comment.resolved && Boolean(comment.threadId) && !reraised(comment));
+        const findingPaths = [...new Set(result.lineComments.map((comment) => comment.path))];
+        const priorPaths = [...new Set(priorThreads.map((comment) => comment.path))];
+        let fileContents: FileContent[] = [];
+        try {
+          fileContents = await fetchFileContentsAtRef(
+            prData.owner,
+            prData.repo,
+            [...new Set([...findingPaths, ...priorPaths])],
+            prData.headSha,
+            prData.githubToken,
+            { maxFiles: 16, maxCharsPerFile: 60_000, maxCharsTotal: 400_000 }
+          );
+        } catch (error) {
+          console.warn('[verifier] could not load full files; verifying from the diff only', {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+
         const verified = await verifyReviewResult({
-          promptFn: (p: string, opts: unknown) =>
-            flue.client.prompt(p, opts as never) as Promise<string>,
+          promptFn,
           model: models[0],
           repo: prData.repo,
           filePatches: preparedFiles.filePatches,
           result,
+          fileContents,
+          verifySuggestions: true,
+          deadlineMs,
         });
         if (verified.notes.length > 0) {
           console.log('[verifier] withheld unconfirmed findings', {
@@ -1064,6 +1150,35 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
           });
         }
         result = verified.result;
+
+        // Still-open prior threads not raised again this run: re-check them on
+        // the current code and withdraw the ones that are refuted (a false
+        // positive otherwise blocks the PR forever, since no code change will
+        // ever "fix" it). Only threads in files this run could see.
+        if (priorThreads.length > 0 && Date.now() < deadlineMs) {
+          withdrawnThreads = await reverifyPriorThreads({
+            promptFn,
+            model: models[0],
+            repo: prData.repo,
+            threads: priorThreads
+              .filter((comment) => reviewedPaths.has(comment.path) || !allChunked.has(comment.path))
+              .map((comment) => ({
+                id: comment.id,
+                path: comment.path,
+                line: comment.line,
+                body: comment.body,
+                humanReplies: comment.humanReplies,
+              })),
+            fileContents,
+            filePatches: preparedFiles.filePatches,
+            deadlineMs,
+          });
+          if (withdrawnThreads.length > 0) {
+            console.log('[reverify] prior threads refuted on current code', {
+              count: withdrawnThreads.length,
+            });
+          }
+        }
       }
 
       if (this.env.DB && memoryContext) {
@@ -1091,7 +1206,7 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
         }
       }
 
-      return { preparedFiles, result };
+      return { preparedFiles, result, withdrawnThreads };
     } catch (error) {
       if (error instanceof AllModelsFailedError) {
         // A dead sandbox DO reads as a failure on every model (e.g. "this
@@ -1267,22 +1382,54 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
       preparedFiles.filePatches,
       Boolean(preparedFiles.incrementalSince)
     );
+    // Prior threads the LLM step's re-verification refuted on the current code
+    // (false positives no code change would ever "fix"). Never one the matcher
+    // still sees raised in this run, and never while a withheld finding could
+    // be that same issue.
+    const verifiedIds = new Set(verifiedResolutions.map((comment) => comment.id));
+    const withdrawnById = new Map((llmResult.withdrawnThreads ?? []).map((thread) => [thread.commentId, thread]));
+    const withdrawnResolutions = result.verificationPending || result.qualityFilterPending
+      ? []
+      : activePreviousComments.filter((comment) =>
+          withdrawnById.has(comment.id) && !verifiedIds.has(comment.id) && !stillTrackedCommentIds.has(comment.id));
+
     // Resolve the verified threads before the verdict, so the approval gate
     // only stops counting threads GitHub confirms resolved. resolveReviewThread
     // is idempotent and the acknowledgement is reserved, so a replayed step
     // does not duplicate anything.
     let resolvedThreadIds = new Set<number>();
-    if (verifiedResolutions.length > 0) {
+    const withdrawnThreadIds = new Set<number>();
+    if (verifiedResolutions.length > 0 || withdrawnResolutions.length > 0) {
+      const reserve = runId ? (commentId: number) => (processorStub as any).reserveFixedReply(runId, commentId) : undefined;
       try {
-        resolvedThreadIds = await resolveFixedComments(
-          owner,
-          repo,
-          prNumber,
-          verifiedResolutions,
-          headSha,
-          githubToken,
-          runId ? (commentId) => (processorStub as any).reserveFixedReply(runId, commentId) : undefined
-        );
+        if (verifiedResolutions.length > 0) {
+          resolvedThreadIds = await resolveFixedComments(
+            owner,
+            repo,
+            prNumber,
+            verifiedResolutions,
+            headSha,
+            githubToken,
+            reserve
+          );
+        }
+        if (withdrawnResolutions.length > 0) {
+          const withdrawn = await resolveFixedComments(
+            owner,
+            repo,
+            prNumber,
+            withdrawnResolutions,
+            headSha,
+            githubToken,
+            reserve,
+            (comment) => withdrawnReplyBody(headSha, withdrawnById.get(comment.id)?.explanation ?? '')
+          );
+          for (const id of withdrawn) {
+            withdrawnThreadIds.add(id);
+            resolvedThreadIds.add(id);
+          }
+          console.log('Withdrew refuted DonMerge threads', { withdrawn: withdrawn.size });
+        }
       } catch (error) {
         console.warn('Failed to resolve verified threads', {
           owner,
@@ -1291,20 +1438,21 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
           error: error instanceof Error ? error.message : String(error),
         });
       }
-      const fixedIssues = new Map<string, TrackedIssue>();
+      const closedIssues = new Map<string, TrackedIssue>();
       for (const issue of storedIssues) {
-        if (typeof issue.githubCommentId === 'number' && resolvedThreadIds.has(issue.githubCommentId)) {
-          const fixed = transitionToFixed(issue, headSha);
-          fixedIssues.set(issue.id, fixed);
-          updatedIssues.set(issue.id, fixed);
-        }
+        if (typeof issue.githubCommentId !== 'number' || !resolvedThreadIds.has(issue.githubCommentId)) continue;
+        const closed = withdrawnThreadIds.has(issue.githubCommentId)
+          ? transitionToDismissed(issue, headSha)
+          : transitionToFixed(issue, headSha);
+        closedIssues.set(issue.id, closed);
+        updatedIssues.set(issue.id, closed);
       }
-      // Persist the fixed transitions now (previous state + fixes only): the
-      // threads are already resolved on GitHub, so a later failure in this
-      // step must not leave their issues open in the DO.
-      if (fixedIssues.size > 0) {
+      // Persist the fixed/dismissed transitions now (previous state + these
+      // only): the threads are already resolved on GitHub, so a later failure
+      // in this step must not leave their issues open in the DO.
+      if (closedIssues.size > 0) {
         await (processorStub as any).saveTrackedIssuesRpc(
-          storedIssues.map((issue) => fixedIssues.get(issue.id) ?? issue),
+          storedIssues.map((issue) => closedIssues.get(issue.id) ?? issue),
           runId
         );
       }
@@ -1329,6 +1477,7 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
         ? ['A potentially critical candidate was withheld by the quality filter. Inspect the summary and reviewed changes; this review does not certify the PR as clean.']
         : []),
       ...(gated.review.memoryProvenancePending ? [formatMissingMemoryProvenance()] : []),
+      ...(partialScopeSummaryNote(preparedFiles.coverage) ? [partialScopeSummaryNote(preparedFiles.coverage)!] : []),
     ];
     const reviewForPublication = reviewNotes.length
       ? { ...gated.review, summary: `${gated.review.summary}\n\n${reviewNotes.join('\n\n')}` }
@@ -1363,7 +1512,7 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
     if (
       prData.retrigger &&
       !preparedFiles.incrementalSince &&
-      resolvedThreadIds.size === verifiedResolutions.length &&
+      resolvedThreadIds.size === verifiedResolutions.length + withdrawnResolutions.length &&
       reviewForPublication.approved &&
       !gated.overridden &&
       preparedFiles.coverage.scopeComplete &&

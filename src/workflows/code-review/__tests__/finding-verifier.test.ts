@@ -13,8 +13,10 @@ import { describe, it, expect, vi } from 'vitest';
 
 import type { ReviewComment, ReviewResult } from '../types';
 import {
+  buildReverificationPrompt,
   buildVerificationPrompt,
   mergeSecondPass,
+  reverifyPriorThreads,
   parseVerifierResponse,
   verifyReviewResult,
 } from '../finding-verifier';
@@ -327,5 +329,114 @@ describe('mergeSecondPass', () => {
     const second = { ...review([]), criticalIssues: ['Removing the guard allows unbounded SMS abuse.'] };
     const merged = mergeSecondPass(first, second);
     expect(merged.criticalIssues).toContain('Removing the guard allows unbounded SMS abuse.');
+  });
+});
+
+// ── Full-file context, suggestion verification, prior-thread re-verification ─
+
+describe('verifier with full-file context', () => {
+  const fullFile = {
+    path: 'src/api/bookings.ts',
+    content: 'async fetchEventDates() {\n  try { await fetch(url) } catch (error) { console.error(error) }\n}',
+  };
+
+  it('shows the full head file and the callee/docblock refutation routes', () => {
+    const prompt = buildVerificationPrompt({ repo: 'rms', candidate: critical(), diffExcerpt: 'FILE: x\n@@', fullFile });
+    expect(prompt).toContain('FULL FILE AT HEAD: src/api/bookings.ts');
+    expect(prompt).toContain('catch (error)');
+    expect(prompt).toMatch(/catches its own errors/);
+    expect(prompt).toMatch(/docblock/);
+  });
+
+  it('verifies a critical from the full file even without a diff hunk', async () => {
+    const promptFn = vi.fn(async () => '{"verdict":"refuted","explanation":"fetchEventDates catches its own errors"}');
+    const out = await verifyReviewResult({
+      promptFn,
+      model: MODEL,
+      repo: 'rms',
+      filePatches: [],
+      result: review([critical()]),
+      fileContents: [fullFile],
+    });
+    expect(promptFn).toHaveBeenCalledTimes(1);
+    expect(out.result.lineComments).toEqual([]);
+    expect(out.notes[0]).toContain('refuted');
+  });
+
+  it('drops refuted suggestions quietly and keeps the rest when verifySuggestions is on', async () => {
+    const keep = critical({ severity: 'suggestion', issueKey: 'keep', line: 42 });
+    const drop = critical({ severity: 'suggestion', issueKey: 'drop', line: 42, body: 'unhandled rejection' });
+    const promptFn = vi.fn(async (prompt: string) =>
+      prompt.includes('unhandled rejection')
+        ? '{"verdict":"refuted","explanation":"the callee catches"}'
+        : '{"verdict":"insufficient_evidence","explanation":"cannot tell"}');
+    const base = review([keep, drop]);
+    const out = await verifyReviewResult({
+      promptFn, model: MODEL, repo: 'rms', filePatches: PATCHES, result: base, verifySuggestions: true,
+    });
+    expect(out.result.lineComments).toEqual([keep]);
+    expect(out.notes).toEqual([]);
+    expect(out.result.verificationPending).toBeUndefined();
+    expect(out.result.summary).toBe(base.summary);
+  });
+
+  it('leaves suggestions alone when verifySuggestions is off', async () => {
+    const promptFn = vi.fn();
+    const out = await verifyReviewResult({ promptFn, model: MODEL, repo: 'rms', filePatches: PATCHES, result: review([suggestion()]) });
+    expect(promptFn).not.toHaveBeenCalled();
+    expect(out.result.lineComments).toHaveLength(1);
+  });
+
+  it('stops verifying when out of time: criticals stay unverified, never published as supported', async () => {
+    const promptFn = vi.fn();
+    const out = await verifyReviewResult({
+      promptFn, model: MODEL, repo: 'rms', filePatches: PATCHES, result: review([critical()]),
+      deadlineMs: 100, now: () => 200,
+    });
+    expect(promptFn).not.toHaveBeenCalled();
+    expect(out.result.lineComments).toEqual([]);
+    expect(out.result.verificationPending).toBe(true);
+  });
+});
+
+describe('reverifyPriorThreads', () => {
+  const thread = {
+    id: 4584168125,
+    path: 'app/Domain/CRM/WhatsAppMessage.php',
+    line: 59,
+    body: '🔴 **Issue:** The body is truncated to MAX_BODY_LENGTH + 100, so Meta rejects it.',
+    humanReplies: ['validate() refuses anything over 1024 before it reaches Meta'],
+  };
+  const file = { path: thread.path, content: '/** validate() refuses it before anything reaches Meta */\nmb_substr($body, 0, self::MAX_BODY_LENGTH + 100)' };
+
+  it('includes the claim, the human replies and the current file', () => {
+    const prompt = buildReverificationPrompt({ repo: 'rms', thread, fullFile: file });
+    expect(prompt).toContain('MAX_BODY_LENGTH + 100, so Meta rejects it');
+    expect(prompt).toContain('HUMAN REPLIES IN THE THREAD');
+    expect(prompt).toContain('validate() refuses anything over 1024');
+    expect(prompt).toContain('FULL FILE AT HEAD');
+  });
+
+  it('withdraws only threads that are refuted', async () => {
+    const other = { ...thread, id: 2, body: 'real bug' };
+    const promptFn = vi.fn(async (prompt: string) =>
+      prompt.includes('real bug')
+        ? '{"verdict":"supported","explanation":"still broken"}'
+        : '{"verdict":"refuted","explanation":"validate() rejects bodies over 1024"}');
+    const withdrawn = await reverifyPriorThreads({ promptFn, model: MODEL, repo: 'rms', threads: [thread, other], fileContents: [file] });
+    expect(withdrawn).toEqual([{ commentId: thread.id, explanation: 'validate() rejects bodies over 1024' }]);
+  });
+
+  it('keeps threads open on errors, bad JSON, missing files or no time', async () => {
+    const failing = vi.fn(async () => { throw new Error('timeout'); });
+    expect(await reverifyPriorThreads({ promptFn: failing, model: MODEL, repo: 'rms', threads: [thread], fileContents: [file] })).toEqual([]);
+
+    const junk = vi.fn(async () => 'not json');
+    expect(await reverifyPriorThreads({ promptFn: junk, model: MODEL, repo: 'rms', threads: [thread], fileContents: [file] })).toEqual([]);
+
+    const never = vi.fn();
+    expect(await reverifyPriorThreads({ promptFn: never, model: MODEL, repo: 'rms', threads: [thread], fileContents: [] })).toEqual([]);
+    expect(await reverifyPriorThreads({ promptFn: never, model: MODEL, repo: 'rms', threads: [thread], fileContents: [file], deadlineMs: 1, now: () => 2 })).toEqual([]);
+    expect(never).not.toHaveBeenCalled();
   });
 });

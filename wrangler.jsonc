@@ -24,6 +24,10 @@
 		"CODEX_MODEL": "aigateway/dynamic/donmerge-text-fallback",
 		"FALLBACK_MODEL": "openai/gpt-4o",
 		"MAX_REVIEW_FILES": "50",
+		// Large PRs are reviewed in up to this many prompt-sized parts (riskiest files first).
+		"DONMERGE_MAX_REVIEW_CHUNKS": "3",
+		// Try to refute every finding (and re-check still-open threads) with the full file at head.
+		"DONMERGE_VERIFY_FINDINGS": "true",
 		"REVIEW_TRIGGER": "@donmerge",
 		// Enable after evaluating scoped-memory quality on a representative PR corpus.
 		"DONMERGE_SCOPED_MEMORY": "false",
@@ -161,6 +165,8 @@
 				"CODEX_MODEL": "aigateway/dynamic/donmerge-text-fallback",
 				"FALLBACK_MODEL": "openai/gpt-4o",
 				"MAX_REVIEW_FILES": "50",
+				"DONMERGE_MAX_REVIEW_CHUNKS": "3",
+				"DONMERGE_VERIFY_FINDINGS": "true",
 				"REVIEW_TRIGGER": "@donmerge",
 				"SENTRY_WEBHOOK_SECRET": "8985db9836f18ca919fc75803b49051ae776ffb8f473add014763c789aeec52b,2eeca971c16e6018b0e40bcb9111378324c3ae62d2933a91a46162107bbf634f",
 				"SENTRY_REPO_MAP": "mantto:mauroziux/mantto:main,contapp-ct:contappCo/contapp:master",
