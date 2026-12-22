@@ -5,6 +5,11 @@
 import type { WebhookPayload, TriggerResult, FeedbackCommand } from './types';
 import { parseDonmergeCommand } from './feedback-handler';
 
+/** True when a comment is only the trigger tag, with no text to interpret. */
+export function isBareTrigger(body: string, triggerTag?: string): boolean {
+  return body.trim().toLowerCase() === (triggerTag ?? '@donmerge').trim().toLowerCase();
+}
+
 /**
  * Parse webhook event to determine if a review should be triggered.
  */

@@ -3,7 +3,7 @@ import { extractRawFlueResponse } from '../../workflows/code-review/utils';
 import { OpenCodeRuntime, type OpenCodeSandbox } from '../opencode-runtime';
 
 const model = { providerID: 'aigateway', modelID: 'dynamic/route' };
-const json = (body: unknown) => new Response(JSON.stringify(body));
+const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
 const result = (text: string) => `---RESULT_START---\n${text}\n---RESULT_END---`;
 
 interface Turn {
@@ -12,7 +12,7 @@ interface Turn {
 }
 
 /** Sandbox whose OpenCode server answers each prompt with the next turn. */
-function fakeSandbox(turns: Turn[], info: Response = json({ version: '2.6.6' })) {
+function fakeSandbox(turns: Turn[], ...info: Response[]) {
   const calls: Array<{ route: string; body: any; authorization: string | null }> = [];
   const started: Array<{ command: string; env: Record<string, string> }> = [];
   let taken = 0;
@@ -26,7 +26,7 @@ function fakeSandbox(turns: Turn[], info: Response = json({ version: '2.6.6' }))
       const route = `${(request as unknown as { method: string }).method} ${url.pathname}`;
       const text = await request.text();
       calls.push({ route, body: text ? JSON.parse(text) : undefined, authorization: request.headers.get('authorization') });
-      if (route === 'GET /api/info') return info;
+      if (route === 'GET /api/info') return info.shift() ?? json({ version: '2.6.6' });
       if (route === 'POST /api/session') return json({ data: { id: 'ses_1' } });
       if (route === 'POST /api/session/ses_1/prompt') {
         taken += 1;
@@ -63,6 +63,13 @@ describe('OpenCodeRuntime.setup', () => {
     expect(command).toBe('cd /home/user && opencode serve --port 48765 --hostname 0.0.0.0');
     expect(JSON.parse(env.OPENCODE_CONFIG_CONTENT)).toMatchObject({ providers: { aigateway: {} }, update: 'disable' });
     expect(calls[0].authorization).toBe(`Basic ${btoa(`opencode:${env.OPENCODE_PASSWORD}`)}`);
+  });
+
+  it('waits while the server answers 503 because it is still starting', async () => {
+    const starting = () => json({ code: 'service_starting' }, 503);
+    const { runtime, calls } = fakeSandbox([], starting(), starting());
+    await runtime.setup();
+    expect(calls.map((call) => call.route)).toEqual(Array(3).fill('GET /api/info'));
   });
 
   it.each([
