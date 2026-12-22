@@ -57,7 +57,7 @@ export interface WorkerEnv {
   DONMERGE_FILE_CONTEXT?: string;
   /** Comma-separated owner/repo list that gets merge-risk labels. Empty = off. */
   DONMERGE_RISK_LABEL_REPOS?: string;
-  /** Subset of the above where low-risk PRs are also APPROVED. Empty = off. */
+  /** Subset of the above where risk 1 and 2 PRs are also APPROVED. Empty = off. */
   DONMERGE_AUTO_APPROVE_REPOS?: string;
   /** Max prompts a large PR is split into for review (default 3, max 6). */
   DONMERGE_MAX_REVIEW_CHUNKS?: string;
@@ -437,15 +437,17 @@ export interface DonmergeConfig {
   instructions?: string;
   /** Path-specific severity overrides. Map of glob pattern → severity. */
   severity?: Record<string, 'critical' | 'suggestion' | 'low'>;
-  /** Which paths may skip a human reviewer (merge-risk labels). */
+  /** What needs a human reviewer (merge-risk labels). */
   risk?: MergeRiskConfig;
 }
 
 export interface MergeRiskConfig {
-  /** Globs that count as low risk. Replaces the built-in list. */
+  /** Globs that count as risk 1, on top of the built-in ones. */
   low?: string[];
-  /** Globs that always need a human, on top of the built-in ones. */
+  /** Globs that always need a human (risk 3), on top of the built-in ones. */
   human?: string[];
+  /** Changed code lines above which a PR needs a human (default 400). */
+  max_lines?: number;
 }
 
 /**

@@ -57,8 +57,8 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
 # LAYER 4: Install OpenCode CLI (changes occasionally)
 # Download, install, and cleanup in single layer
 # Pinned: src/lib/opencode-runtime.ts speaks the OpenCode 2 server API, and an
-# unpinned install once broke every review on deploy. To upgrade, change the
-# version here; the "Review smoke test" CI job shows whether reviews still work.
+# unpinned install can swap in an incompatible version on deploy. To upgrade,
+# change the version here; the "Review smoke test" CI job shows whether reviews still work.
 # -----------------------------------------------------------------------------
 ARG OPENCODE_VERSION=2.6.6
 RUN set -eux; \
