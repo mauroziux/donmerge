@@ -1,8 +1,10 @@
 import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
+  exec: vi.fn(async (_command: string, _options: unknown) => ({ success: true, exitCode: 0, stderr: '' })),
+  runtimeOptions: [] as unknown[],
   review: vi.fn(async (_options: { prompt: string }) => ({
     approved: true,
     summary: 'Considered learning #1.',
@@ -26,11 +28,12 @@ vi.mock('cloudflare:workers', () => ({
 }));
 vi.mock('cloudflare:workflows', () => ({ NonRetryableError: class extends Error {} }));
 vi.mock('@cloudflare/sandbox', () => ({
-  getSandbox: () => ({ setEnvVars: async () => {}, destroy: async () => {} }),
+  getSandbox: () => ({ exec: mocks.exec, destroy: async () => {} }),
 }));
 vi.mock('../../../lib/opencode-runtime', () => ({
   OpenCodeRuntime: class {
     client = { prompt: async () => '' };
+    constructor(options: unknown) { mocks.runtimeOptions.push(options); }
     async setup() {}
   },
 }));
@@ -43,6 +46,14 @@ vi.mock('../review-model-runner', () => ({
 }));
 
 import { CodeReviewWorkflow } from '../code-review-workflow';
+
+const archiveLink = 'https://codeload.github.com/org/repo/legacy.tar.gz/head?token=TEMP';
+const githubFetch = vi.fn();
+beforeEach(() => {
+  githubFetch.mockReset().mockResolvedValue({ status: 302, headers: new Headers({ location: archiveLink }) });
+  vi.stubGlobal('fetch', githubFetch);
+});
+afterEach(() => vi.unstubAllGlobals());
 
 /** SQLite-backed D1 adapter: bind returns independent statements, as in D1. */
 function sqliteD1(sqlite: DatabaseSync): D1Database {
@@ -188,5 +199,52 @@ describe('memory in the review workflow', () => {
     } finally {
       sqlite.close();
     }
+  });
+});
+
+describe('repository access in the review workflow', () => {
+  const review = () => {
+    const env = {
+      Sandbox: {},
+      CODEX_MODEL: 'aigateway/dynamic/route',
+      CF_AI_GATEWAY_URL: 'https://gateway.test',
+      CF_AI_GATEWAY_TOKEN: 'gateway-key',
+      CF_AI_GATEWAY_ROUTE: 'route',
+      GLM_API_KEY: 'glm-key',
+      OPENAI_API_KEY: 'openai-key',
+      KIMI_API_KEY: 'kimi-key',
+    };
+    const workflow = new CodeReviewWorkflow({} as never, env as never) as unknown as {
+      runLlmReview(prepared: unknown): Promise<{ withoutRepository?: boolean }>;
+    };
+    mocks.review.mockClear();
+    mocks.exec.mockClear();
+    mocks.runtimeOptions.length = 0;
+    return workflow.runLlmReview({
+      prData: {
+        owner: 'org', repo: 'repo', prNumber: 42, headSha: 'head',
+        checkRunId: 777, githubToken: 'github-token', retrigger: false,
+      },
+      diffText: 'FILE: src/a.ts\n+changed',
+      repoContext: {},
+      activePreviousComments: [],
+      filePatches: [{ filename: 'src/a.ts', patch: '@@ -1 +1 @@\n+changed' }],
+    });
+  };
+
+  it('checks out the repository and gives the sandbox only the keys it needs', async () => {
+    expect((await review()).withoutRepository).toBe(false);
+    expect(mocks.review.mock.calls[0][0].prompt).toContain('FULL REPOSITORY ACCESS');
+
+    const received = JSON.stringify([mocks.exec.mock.calls, mocks.runtimeOptions]);
+    for (const key of ['gateway-key', 'glm-key', 'openai-key']) expect(received).toContain(key);
+    for (const key of ['github-token', 'kimi-key']) expect(received).not.toContain(key);
+  });
+
+  it('still reviews the diff, and reports it, when the repository cannot be downloaded', async () => {
+    githubFetch.mockResolvedValue({ status: 404, headers: new Headers() });
+    expect((await review()).withoutRepository).toBe(true);
+    expect(mocks.exec).not.toHaveBeenCalled();
+    expect(mocks.review.mock.calls[0][0].prompt).not.toContain('FULL REPOSITORY ACCESS');
   });
 });

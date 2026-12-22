@@ -89,6 +89,12 @@ DonMerge installs as a GitHub App and automatically reviews PRs in configured re
 | **Incremental re-reviews** — after a fully covered, clean review, a push reviews only files changed since that SHA. Falls back to the full diff on force-push, base change, compare failure, an incomplete or blocking prior review, unresolved threads, or uncertain saved state. | on | `DONMERGE_INCREMENTAL_REVIEW=false` |
 | **Trivial skip** — PRs made only of docs/metadata/lockfiles complete a neutral check ("Trivial change — review skipped") without an LLM pass. Any high-risk signal (e.g. `.github/webhook-*.yml`) or explicit `@donmerge` request overrides the skip. | on | `DONMERGE_SKIP_TRIVIAL=false` |
 
+#### Repository access
+
+The reviewer and the finding verifier can read and search the whole repository at the reviewed commit, not only the diff, so a finding can be checked against callers, guards and contracts elsewhere. If the download fails, the review runs on the diff and says so.
+
+The code under review is untrusted, so the model can only read and search files: no shell, no network, no edits, nothing outside the checkout. The GitHub token never enters the sandbox (the Worker passes GitHub's short-lived archive link instead), and only the keys of the models the run can use do. Config, plugins, symlinks and agent instruction files committed in a PR have no effect. `npm run smoke:review` checks this against a real OpenCode server.
+
 #### Merge-risk labels
 
 For repositories in `DONMERGE_RISK_LABEL_REPOS`, every PR gets one label, and the review body says why:

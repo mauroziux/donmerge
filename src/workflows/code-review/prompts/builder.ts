@@ -15,6 +15,7 @@ import {
   CRITICAL_RULES,
   INVESTIGATION_GUIDE,
   SECOND_PASS_HEADER,
+  repositoryAccessSection,
   COMMENT_FORMAT,
   EXAMPLE_COMMENT,
   LANGUAGE_GUIDELINES,
@@ -69,6 +70,8 @@ export interface PromptBuilderOptions {
   secondPass?: boolean;
   /** Full reviewed files at head, injected as untrusted data (plan 003-U1) */
   fileContents?: Array<{ path: string; content: string }>;
+  /** Directory with the whole repository at head, when the agent can read it. */
+  checkoutDir?: string;
 }
 
 /**
@@ -244,6 +247,10 @@ export class ReviewPromptBuilder {
     // code the diff does not show, so guards/callers can be checked.
     if (this.options.fileContents && this.options.fileContents.length > 0) {
       this.addFileContentsSection(this.options.fileContents);
+    }
+
+    if (this.options.checkoutDir) {
+      this.addSection(repositoryAccessSection(this.options.checkoutDir));
     }
 
     // 11. Diff to review (with incremental scope note when applicable)

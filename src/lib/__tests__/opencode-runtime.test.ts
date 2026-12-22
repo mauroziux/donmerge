@@ -62,6 +62,13 @@ describe('OpenCodeRuntime.setup', () => {
     const { command, env } = started[0];
     expect(command).toBe('cd /home/user && opencode serve --port 48765 --hostname 0.0.0.0');
     expect(JSON.parse(env.OPENCODE_CONFIG_CONTENT)).toMatchObject({ providers: { aigateway: {} }, update: 'disable' });
+    // Last match wins: everything denied, then only reading and searching allowed.
+    expect(JSON.parse(env.OPENCODE_CONFIG_CONTENT).permissions).toEqual([
+      { action: '*', resource: '*', effect: 'deny' },
+      { action: 'read', resource: '*', effect: 'allow' },
+      { action: 'grep', resource: '*', effect: 'allow' },
+      { action: 'glob', resource: '*', effect: 'allow' },
+    ]);
     expect(calls[0].authorization).toBe(`Basic ${btoa(`opencode:${env.OPENCODE_PASSWORD}`)}`);
   });
 

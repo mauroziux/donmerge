@@ -20,6 +20,18 @@ const DEFAULT_POLL_INTERVAL_MS = 10_000;
 /** Safety net only: callers bound every prompt with their own, shorter timeout. */
 const MAX_PROMPT_MS = 60 * 60_000;
 const MESSAGE_PAGE_SIZE = 200;
+/** Model turns per prompt. On the last one OpenCode withholds the tools, so the model has to answer. */
+const MAX_AGENT_STEPS = 30;
+
+/**
+ * The agent reads code written by whoever opened the PR, and its process holds
+ * the model keys. It can look at files under its working directory and nothing
+ * else: no shell, network, edits or paths outside it.
+ */
+const READ_ONLY_PERMISSIONS = [
+  { action: '*', resource: '*', effect: 'deny' },
+  ...['read', 'grep', 'glob'].map((action) => ({ action, resource: '*', effect: 'allow' })),
+];
 
 const HEADLESS_PREAMBLE =
   'You are running in headless mode with no human operator. Work autonomously — never ask questions, never wait for user input, never use the question tool. Make your best judgment and proceed independently.';
@@ -48,6 +60,8 @@ export interface OpenCodeRuntimeOptions {
   sandbox: OpenCodeSandbox;
   workdir: string;
   opencodeConfig: Record<string, unknown>;
+  /** Extra variables for the server process, e.g. keys of providers OpenCode knows by itself. */
+  env?: Record<string, string>;
   pollIntervalMs?: number;
 }
 
@@ -94,21 +108,23 @@ export class OpenCodeRuntime {
 
   /** Start the server and check that it is the OpenCode version this code speaks to. */
   async setup(): Promise<void> {
-    const { sandbox, workdir, opencodeConfig } = this.options;
+    const { sandbox, workdir, opencodeConfig, env } = this.options;
     const deadline = Date.now() + STARTUP_TIMEOUT_MS;
     const process = await sandbox.startProcess(
       `cd ${workdir} && opencode serve --port ${OPENCODE_PORT} --hostname 0.0.0.0`,
       {
         env: {
+          ...env,
           OPENCODE_PASSWORD: this.password,
+          OPENCODE_DISABLE_PROJECT_CONFIG: '1',
+          OPENCODE_CONFIG_PROJECT_DISABLE: '1',
+          OPENCODE_DISABLE_CLAUDE_CODE: '1',
           OPENCODE_CONFIG_CONTENT: JSON.stringify({
             ...opencodeConfig,
             // The image pins the version; the server must not replace itself.
             update: 'disable',
-            permissions: [
-              { action: '*', resource: '*', effect: 'allow' },
-              { action: 'question', resource: '*', effect: 'deny' },
-            ],
+            permissions: READ_ONLY_PERMISSIONS,
+            agents: { build: { steps: MAX_AGENT_STEPS } },
           }),
         },
       },

@@ -3,6 +3,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { OPENCODE_PORT, type OpenCodeSandbox } from '../src/lib/opencode-runtime';
+import type { CheckoutSandbox } from '../src/lib/repository-checkout';
 
 const CONTAINER = `donmerge-smoke-${process.pid}`;
 
@@ -10,28 +11,46 @@ const CONTAINER = `donmerge-smoke-${process.pid}`;
  * Stand-in for the Cloudflare Sandbox: runs commands in the sandbox image when
  * SMOKE_IMAGE is set (what CI does), or directly on this machine otherwise.
  */
-export class LocalSandbox implements OpenCodeSandbox {
+export class LocalSandbox implements OpenCodeSandbox, CheckoutSandbox {
   private readonly image = process.env.SMOKE_IMAGE;
   private readonly home = mkdtempSync(join(tmpdir(), 'donmerge-smoke-'));
   private child?: ChildProcess;
+  private containerStarted = false;
 
   /** How the server reaches this machine. */
   readonly host = this.image ? 'host.docker.internal' : '127.0.0.1';
   readonly workdir = this.image ? '/home/user' : this.home;
 
+  /** Spawn a command in the sandbox image, or on this machine. */
+  private run(command: string, env: Record<string, string>, cwd: string): ChildProcess {
+    if (!this.image) {
+      return spawn('bash', ['-c', command], { cwd, env: { PATH: process.env.PATH, HOME: this.home, ...env } });
+    }
+    if (!this.containerStarted) {
+      execFileSync('docker', [
+        'run', '-d', '--rm', '--name', CONTAINER, '--entrypoint', 'sleep',
+        '-p', `${OPENCODE_PORT}:${OPENCODE_PORT}`,
+        '--add-host', 'host.docker.internal:host-gateway',
+        this.image, 'infinity',
+      ], { stdio: 'ignore' });
+      this.containerStarted = true;
+    }
+    return spawn('docker', [
+      'exec', '-w', cwd, ...Object.keys(env).flatMap((name) => ['-e', name]), CONTAINER, 'bash', '-c', command,
+    ], { env: { ...process.env, ...env } });
+  }
+
+  async exec(command: string, options: { cwd: string; env: Record<string, string>; timeout: number }) {
+    const child = this.run(command, options.env, options.cwd);
+    let stderr = '';
+    child.stderr?.on('data', (data) => (stderr += data));
+    const exitCode = await new Promise<number>((resolve) => child.on('close', (code) => resolve(code ?? 1)));
+    return { success: exitCode === 0, exitCode, stderr };
+  }
+
   async startProcess(command: string, options?: { env?: Record<string, string> }) {
-    const env = options?.env ?? {};
-    this.child = this.image
-      ? spawn('docker', [
-          'run', '--rm', '--name', CONTAINER, '--entrypoint', 'bash',
-          '-p', `${OPENCODE_PORT}:${OPENCODE_PORT}`,
-          '--add-host', 'host.docker.internal:host-gateway',
-          ...Object.keys(env).flatMap((name) => ['-e', name]),
-          this.image, '-c', command,
-        ], { env: { ...process.env, ...env } })
-      : spawn('bash', ['-c', `exec bash -c '${command.replace('&& ', '&& exec ')}'`], {
-          env: { PATH: process.env.PATH, HOME: this.home, ...env },
-        });
+    // `exec` makes the child the server itself, so destroy() stops it.
+    this.child = this.run(command.replace('&& ', '&& exec '), options?.env ?? {}, this.workdir);
     let stdout = '';
     let stderr = '';
     this.child.stdout?.on('data', (data) => (stdout += data));
@@ -61,7 +80,7 @@ export class LocalSandbox implements OpenCodeSandbox {
 
   async destroy(): Promise<void> {
     if (this.image) {
-      execFileSync('docker', ['rm', '-f', CONTAINER], { stdio: 'ignore' });
+      if (this.containerStarted) execFileSync('docker', ['rm', '-f', CONTAINER], { stdio: 'ignore' });
       return;
     }
     this.child?.kill('SIGTERM');
