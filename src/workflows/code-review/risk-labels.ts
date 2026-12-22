@@ -1,20 +1,32 @@
 /**
- * GitHub side of the merge-risk verdict: the two labels, and withdrawing a
- * verdict that no longer describes the PR. Best-effort throughout: a labelling
+ * GitHub side of the merge-risk verdict: the labels, and withdrawing a verdict
+ * that no longer describes the PR. Best-effort throughout: a labelling
  * failure must never fail a review that was already published.
  */
 
 import { githubFetch, isDonmergeBotAuthor } from './github-api';
 import { GitHubApiError } from './github-retry';
-import type { MergeRiskDecision } from './merge-risk';
+import type { RiskLevel } from './merge-risk';
 
-export const LOW_RISK_LABEL = 'low-risk';
-export const HUMAN_REVIEW_LABEL = 'needs-human-review';
+interface Label {
+  name: string;
+  color: string;
+  description: string;
+}
 
-const LABELS = {
-  low: { name: LOW_RISK_LABEL, color: '0e8a16', description: 'DonMerge: low-risk change, reviewed clean' },
-  human: { name: HUMAN_REVIEW_LABEL, color: 'd93f0b', description: 'DonMerge: a person should review this' },
+const LABELS: Record<RiskLevel, Label> = {
+  1: { name: 'risk-1', color: '0e8a16', description: 'DonMerge: docs, tests, translations or looks; no human approval needed' },
+  2: { name: 'risk-2', color: 'fbca04', description: 'DonMerge: ordinary change; no human approval needed' },
+  3: { name: 'risk-3', color: 'd93f0b', description: 'DonMerge: needs human approval' },
 };
+
+/** Labels of the earlier two-level scheme, cleaned up as PRs are relabelled. */
+const OLD_LOW_LABEL = 'low-risk';
+const OLD_HUMAN_LABEL = 'needs-human-review';
+
+const ALL_LABELS = [...Object.values(LABELS).map((label) => label.name), OLD_LOW_LABEL, OLD_HUMAN_LABEL];
+/** Labels that say no human is needed. */
+const VOUCHING_LABELS = [LABELS[1].name, LABELS[2].name, OLD_LOW_LABEL];
 
 interface PrState {
   head?: { sha?: string };
@@ -41,7 +53,7 @@ async function removeLabel(pr: PrRef, name: string): Promise<void> {
   }
 }
 
-async function ensureLabelExists(pr: PrRef, label: (typeof LABELS)['low']): Promise<void> {
+async function ensureLabelExists(pr: PrRef, label: Label): Promise<void> {
   try {
     await githubFetch(`${base(pr)}/labels/${encodeURIComponent(label.name)}`, pr.token);
   } catch (error) {
@@ -55,18 +67,19 @@ async function ensureLabelExists(pr: PrRef, label: (typeof LABELS)['low']): Prom
 }
 
 /**
- * Put the verdict's label on the PR and take the opposite one off. Returns
+ * Put the verdict's label on the PR and take the others off. Returns
  * false when nothing was applied because the PR moved on or GitHub refused.
  */
-export async function applyRiskLabel(pr: PrRef, level: MergeRiskDecision['level']): Promise<boolean> {
+export async function applyRiskLabel(pr: PrRef, level: RiskLevel): Promise<boolean> {
   const wanted = LABELS[level];
-  const opposite = LABELS[level === 'low' ? 'human' : 'low'];
   try {
     const current = await fetchPr(pr);
     if (current.head?.sha !== pr.headSha) return false;
     const names = (current.labels ?? []).map((label) => label.name.toLowerCase());
-    // Opposite first: a partial failure may leave no label, never both.
-    if (names.includes(opposite.name)) await removeLabel(pr, opposite.name);
+    // Removals first: a partial failure may leave no label, never two.
+    for (const name of ALL_LABELS) {
+      if (name !== wanted.name && names.includes(name)) await removeLabel(pr, name);
+    }
     if (!names.includes(wanted.name)) {
       await ensureLabelExists(pr, wanted);
       await githubFetch(`${base(pr)}/issues/${pr.prNumber}/labels`, pr.token, 'POST', { labels: [wanted.name] });
@@ -79,8 +92,8 @@ export async function applyRiskLabel(pr: PrRef, level: MergeRiskDecision['level'
 }
 
 /**
- * Withdraw what an earlier run vouched for: the low-risk label and DonMerge's
- * approvals. `needs-human-review` stays, since it is the safe state. When the
+ * Withdraw what an earlier run vouched for: the risk 1/2 label and
+ * DonMerge's approvals. `risk-3` stays, since it is the safe state. When the
  * PR has moved past `headSha`, only approvals of older commits are withdrawn;
  * anything on the newer head belongs to that head's own run.
  */
@@ -88,8 +101,8 @@ export async function withdrawRiskVerdict(pr: PrRef): Promise<void> {
   try {
     const current = await fetchPr(pr);
     const isCurrent = current.head?.sha === pr.headSha;
-    if (isCurrent && current.labels?.some((label) => label.name.toLowerCase() === LOW_RISK_LABEL)) {
-      await removeLabel(pr, LOW_RISK_LABEL);
+    for (const { name } of isCurrent ? current.labels ?? [] : []) {
+      if (VOUCHING_LABELS.includes(name.toLowerCase())) await removeLabel(pr, name);
     }
     for (let page = 1; ; page += 1) {
       const reviews = await githubFetch<

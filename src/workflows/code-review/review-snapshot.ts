@@ -23,6 +23,8 @@ export interface PrFileEntry {
   patch?: string;
   previous_filename?: string;
   status?: string;
+  /** Added + deleted lines. */
+  changes?: number;
 }
 
 export interface PrFilesDiscovery {
