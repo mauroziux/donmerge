@@ -109,7 +109,7 @@ A PR is `risk-3` when any of these is true:
 
 - **Size**: more than 400 changed lines of code. Docs, tests, translations and visual edits do not count.
 - **Money**: payments, billing, invoices, refunds, checkout.
-- **Access**: authentication, permissions, policies, security middleware.
+- **Access**: authentication, permissions, policies, security middleware, and any changed line that checks who may do something or which tenant a record belongs to (`authorize()`, `can:`, `hasRole()`, `abort(403)`, `scopeBindings()`…). A missing check is for the review to find, not this rule.
 - **Data**: database migrations, SQL.
 - **Deployment**: CI, Docker, deploy scripts, dependencies, `.env` files, session/CORS/database config.
 - **The reviewer itself**: `.donmerge`, `AGENTS.md`, `CLAUDE.md` and files listed as `skills`.
@@ -122,10 +122,10 @@ The rules come from 720 PRs merged over ten weeks in a production Laravel/Vue re
 | | PRs | Caused a later fix |
 |---|---|---|
 | `risk-1` | 81 | 0 |
-| `risk-2` | 305 | 18 (6%) |
-| `risk-3` | 334 | 59 (18%) |
+| `risk-2` | 262 | 13 (5%) |
+| `risk-3` | 377 | 64 (17%) |
 
-PRs over 400 lines were 27% of the total and caused 68% of the traced bugs. Small changes to payments, access or migrations rarely broke; they are `risk-3` because a mistake there is expensive. The table scores paths and size only, not the review, and tracing is approximate: it misses bugs fixed by adding lines only.
+PRs over 400 lines were 27% of the total and caused 68% of the traced bugs. Small changes to payments, access or migrations rarely broke; they are `risk-3` because a mistake there is expensive. The access-check rule alone moved 43 PRs from `risk-2` to `risk-3`, 5 of which had caused a later fix. The table scores paths, size and changed lines only, not the review, and tracing is approximate: it misses bugs fixed by adding lines only.
 
 A repository can adjust the rules in `.donmerge`, which is read from the destination branch, so a PR cannot relax its own:
 

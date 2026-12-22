@@ -32,6 +32,34 @@ describe('assessPathRisk', () => {
     'app/Policies/BookingPolicy.php', 'app/Http/Middleware/SecurityHeaders.php', 'app/Http/Controllers/Auth/X.php',
   ])('risk 3: %s', (name) => expect(level('README.md', name)).toBe(3));
 
+  describe('access checks in ordinary code', () => {
+    const at = (patch: string, name = 'app/Http/Controllers/TableController.php') =>
+      assessPathRisk([file(name, { patch: `@@ -1 +1 @@\n${patch}` })]);
+
+    it.each([
+      "+Route::prefix('tables')->scopeBindings()->group(fn () => 1);", // rms#5129
+      "+return Rule::exists('restaurant_tables', 'id')->where('restaurant_id', $restaurant->id);", // rms#5129
+      '+abort_unless($table->restaurant_id === $restaurant->id, 404);',
+      "-$this->authorize('update', $booking);",
+      "+Route::get('/x')->middleware('can:access-admin');",
+      '+if ($user->can("edit")) {',
+      '+@can("edit")',
+      '-if ($user->hasRole("owner")) {',
+      '+const user = await requireAuth(request);',
+    ])('risk 3: %s', (line) => {
+      expect(at(line)).toMatchObject({ level: 3, reasons: ['access check changed (`app/Http/Controllers/TableController.php`)'] });
+    });
+
+    it.each([
+      ['a moved check', "-  $this->authorize('update', $b);\n+    $this->authorize('update', $b);"],
+      ['an untouched check', " $this->authorize('update', $b);\n+$x = 1;"],
+      ['a comment', '+// we authorize(this) elsewhere\n+ * abort(403) is not used'],
+      ['ordinary code', "+$cancel = $this->canvas($x);\n+->where('restaurant_id', $id)\n+abort(500);"],
+    ])('risk 2: %s', (_name, patch) => expect(at(patch).level).toBe(2));
+
+    it('ignores checks in tests', () => expect(at('+abort(403);', 'tests/a.php').level).toBe(1));
+  });
+
   it('counts only lines of code towards the size limit', () => {
     const sized = (name: string, changes: number, config = {}) => assessPathRisk([file(name, { changes })], { config });
     expect(sized('app/a.php', 400).level).toBe(2);
