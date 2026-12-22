@@ -31,6 +31,7 @@ import {
   buildAiGatewayOpencodeConfig,
   aiGatewayModelId,
   AI_GATEWAY_PROVIDER_ID,
+  GLM_FALLBACK_MODEL,
   type ModelConfig,
 } from '../../lib/llm-providers';
 import { destroySandbox, SANDBOX_SLEEP_AFTER } from '../../lib/sandbox-lifecycle';
@@ -300,8 +301,8 @@ export class TriageProcessor extends DurableObject<EnvWithBindings> {
       models = [primaryModel];
       const hasGlmKey = !!this.env.GLM_API_KEY && !!this.env.GLM_API_KEY.trim();
       if (hasGlmKey) {
-        const glmModel: ModelConfig = { providerID: 'glm', modelID: '5.2' };
-        if (primaryModel.providerID !== 'glm' || primaryModel.modelID !== '5.2') {
+        const glmModel: ModelConfig = { providerID: 'glm', modelID: GLM_FALLBACK_MODEL };
+        if (primaryModel.providerID !== 'glm' || primaryModel.modelID !== GLM_FALLBACK_MODEL) {
           models.push(glmModel);
         }
       }

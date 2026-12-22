@@ -10,6 +10,7 @@ import { validateApiKey } from './api/auth';
 import { handleSentryWebhook } from './webhooks/sentry';
 import { handleCodeReviewQueue } from './queues/code-review-consumer';
 import { debounceSendOptions } from './queues/push-debounce';
+import { GLM_FALLBACK_MODEL } from './lib/llm-providers';
 import { riskLabelsEnabled } from './workflows/code-review/merge-risk';
 import { syncReactionFeedback } from './workflows/code-review/reaction-feedback-sync';
 
@@ -132,7 +133,7 @@ app.post('/api/v1/debug/providers', async (c) => {
       p.status === 'fulfilled' ? { stdout: (p.value?.stdout ?? '').trim().slice(0, 300), exitCode: p.value?.exitCode } : { rejected: String(p.reason).slice(0, 200) };
     const [kimi, glm, openai, gateway] = await Promise.allSettled([
       tiny('https://api.kimi.com/coding/v1/chat/completions', '$KIMI_API_KEY', 'k3'),
-      tiny('https://open.bigmodel.cn/api/coding/paas/v4/chat/completions', '$GLM_API_KEY', 'glm-4.7'),
+      tiny('https://open.bigmodel.cn/api/coding/paas/v4/chat/completions', '$GLM_API_KEY', GLM_FALLBACK_MODEL),
       tiny('https://api.openai.com/v1/chat/completions', '$OPENAI_API_KEY', 'gpt-4o'),
       t(`printf '%s' '{"model":"dynamic/'"$CF_AI_GATEWAY_ROUTE"'","messages":[{"role":"user","content":"say OK"}],"max_tokens":5,"thinking":{"type":"disabled"}}' > /tmp/g.json; curl -s -m 30 -o /tmp/gr.json -w '%{http_code} %{time_total}s' "$CF_AI_GATEWAY_URL/compat/chat/completions" -H "Authorization: Bearer $CF_AI_GATEWAY_TOKEN" -H 'Content-Type: application/json' -H 'cf-aig-skip-cache: true' -d @/tmp/g.json; head -c 250 /tmp/gr.json`),
     ]);
