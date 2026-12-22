@@ -1,0 +1,29 @@
+name: GLM fallback check
+
+# Reads the last result of the Worker's own GLM fallback check. Nothing else
+# uses that fallback until the AI Gateway is down.
+on:
+  schedule:
+    - cron: "17 7 * * *"
+  workflow_run:
+    workflows: [Deploy]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: GLM fallback answers
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read the last result
+        env:
+          BASE_URL: ${{ vars.WORKER_BASE_URL }}
+          # After a deploy, wait for the Worker's cron (every 15 minutes) to check it.
+          NEWER_THAN: ${{ github.event.workflow_run.run_started_at }}
+        run: bash scripts/check-fallback.sh

@@ -93,10 +93,29 @@ vi.mock('@cloudflare/sandbox', () => ({
 // at module load, so the POST handler is captured in `routeHandlers`.
 import app from './app';
 import { syncReactionFeedback } from './workflows/code-review/reaction-feedback-sync';
+import { readFallbackCheck, runFallbackCheckIfDue } from './api/fallback-check';
 import { validateWebhookFast } from './workflows/code-review';
 import type { WebhookContext } from './workflows/code-review';
 
 const mockedValidate = vi.mocked(validateWebhookFast);
+
+vi.mock('./api/fallback-check', () => ({
+  readFallbackCheck: vi.fn(),
+  runFallbackCheckIfDue: vi.fn().mockResolvedValue(undefined),
+}));
+
+describe('GET /health/fallback', () => {
+  it('shows the stored result and never starts a check', async () => {
+    const handler = routeHandlers.get('GET /health/fallback')!;
+    const c = { env: {}, json: (body: unknown, status: number) => ({ body, status }) };
+
+    for (const [stored, status] of [[{ ok: true }, 200], [{ ok: false }, 503], [null, 404]] as const) {
+      vi.mocked(readFallbackCheck).mockResolvedValueOnce(stored as never);
+      expect(await handler(c)).toMatchObject({ status });
+    }
+    expect(runFallbackCheckIfDue).not.toHaveBeenCalled();
+  });
+});
 
 describe('provider diagnostics authorization', () => {
   it('rejects a model probe before trying to create a sandbox when authentication is missing', async () => {
@@ -299,22 +318,26 @@ describe('scheduled reaction feedback collection', () => {
 
   it('runs the bounded collector only when explicitly enabled', async () => {
     vi.clearAllMocks();
+    vi.mocked(runFallbackCheckIfDue).mockResolvedValue(undefined);
     const pending: Promise<unknown>[] = [];
     const ctx: ExecutionContext = { waitUntil: (work: Promise<unknown>) => { pending.push(work); }, passThroughOnException() {} };
     const env = { DONMERGE_REACTION_SYNC: 'true' } as Parameters<typeof app.scheduled>[1];
     app.scheduled(controller, env, ctx);
     await Promise.all(pending);
     expect(syncReactionFeedback).toHaveBeenCalledWith(env);
-    expect(pending).toHaveLength(1);
+    expect(runFallbackCheckIfDue).toHaveBeenCalledWith(env);
+    expect(pending).toHaveLength(2);
   });
 
   it('does not run when disabled or absent', () => {
     vi.clearAllMocks();
+    vi.mocked(runFallbackCheckIfDue).mockResolvedValue(undefined);
     const ctx: ExecutionContext = { waitUntil: vi.fn(), passThroughOnException() {} };
     for (const flag of [undefined, 'false', 'invalid']) {
       app.scheduled(controller, { DONMERGE_REACTION_SYNC: flag } as Parameters<typeof app.scheduled>[1], ctx);
     }
     expect(syncReactionFeedback).not.toHaveBeenCalled();
-    expect(ctx.waitUntil).not.toHaveBeenCalled();
+    // Only the fallback check runs, once per tick.
+    expect(ctx.waitUntil).toHaveBeenCalledTimes(3);
   });
 });

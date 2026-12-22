@@ -174,6 +174,10 @@ export interface ModelConfig {
  * the ID buildGlmProviderConfig registers in OpenCode. */
 export const GLM_FALLBACK_MODEL = 'glm-5.4';
 
+/** Extra request fields for the GLM fallback. GLM 5.4 always reasons and defaults
+ * to `max` effort, which risks the per-prompt review timeout. */
+export const GLM_FALLBACK_BODY = { reasoning_effort: 'low' } as const;
+
 /**
  * Build the review model order. Primary (proven direct provider) goes first —
  * the gateway hangs for minutes when its route is unhealthy, and a gateway-first
@@ -262,9 +266,6 @@ export function buildKimiProviderConfig(apiKey: string): Record<string, unknown>
 
 /**
  * Build a single OpenCode provider config entry for GLM 5.4.
- *
- * GLM 5.4 always reasons and defaults to `max` effort, which risks the
- * per-prompt review timeout, so the lowest effort is requested instead.
  */
 export function buildGlmProviderConfig(apiKey: string): Record<string, unknown> {
   return {
@@ -277,9 +278,7 @@ export function buildGlmProviderConfig(apiKey: string): Record<string, unknown> 
     models: {
       [GLM_FALLBACK_MODEL]: {
         name: 'GLM 5.4',
-        body: {
-          reasoning_effort: 'low',
-        },
+        body: GLM_FALLBACK_BODY,
       },
     },
   };

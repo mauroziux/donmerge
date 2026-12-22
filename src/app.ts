@@ -6,6 +6,7 @@ import { CodeReviewWorkflow } from './workflows/code-review/code-review-workflow
 import { TriageProcessor } from './workflows/triage/processor';
 import { handlePushReview, handleTriage, handleJobStatus } from './api/routes';
 import { RateLimiter } from './api/rate-limit';
+import { readFallbackCheck, runFallbackCheckIfDue } from './api/fallback-check';
 import { validateApiKey } from './api/auth';
 import { handleSentryWebhook } from './webhooks/sentry';
 import { handleCodeReviewQueue } from './queues/code-review-consumer';
@@ -28,12 +29,18 @@ interface AppEnv extends WorkerEnv {
   // Multi-tenant D1 database (Phase 1)
   DB?: D1Database;
   TENANT_ENCRYPTION_KEY?: string;
+  CF_VERSION_METADATA?: { id: string };
 }
 
 const app = new FlueWorker<AppEnv>();
 
 app.get('/health', (c) => {
   return c.json({ ok: true, service: 'codex-review-webhook' });
+});
+
+app.get('/health/fallback', async (c) => {
+  const last = await readFallbackCheck(c.env);
+  return last ? c.json(last, last.ok ? 200 : 503) : c.json({ ok: false, error: 'not_checked_yet' }, 404);
 });
 
 app.post('/webhook/github', async (c) => {
@@ -160,6 +167,9 @@ export default {
   fetch: app.fetch.bind(app),
   queue: handleCodeReviewQueue,
   scheduled(_controller: { readonly scheduledTime: number; readonly cron: string; noRetry(): void }, env: AppEnv, ctx: ExecutionContext) {
+    ctx.waitUntil(runFallbackCheckIfDue(env).catch(error => {
+      console.error('[fallback-check] Could not run', error);
+    }));
     if (env.DONMERGE_REACTION_SYNC?.trim().toLowerCase() !== 'true') return;
     ctx.waitUntil(syncReactionFeedback(env).then(result => {
       console.log('[reaction-sync] Completed bounded poll', result);
