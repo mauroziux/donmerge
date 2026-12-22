@@ -23,6 +23,9 @@ interface CheckRequest {
   keyType: 'live' | 'test';
 }
 
+/** One small stored value per object, used by fallback-check.ts. */
+type StatusRequest = { action: 'read-status' } | { action: 'write-status'; value: unknown };
+
 export class RateLimiter extends DurableObject {
   private state: DurableObjectState;
 
@@ -32,7 +35,7 @@ export class RateLimiter extends DurableObject {
   }
 
   async fetch(request: Request): Promise<Response> {
-    const body = (await request.json()) as CheckRequest;
+    const body = (await request.json()) as CheckRequest | StatusRequest;
 
     if (body.action === 'check') {
       const config = body.keyType === 'live' ? LIVE_CONFIG : TEST_CONFIG;
@@ -45,6 +48,14 @@ export class RateLimiter extends DurableObject {
       }
 
       return new Response(JSON.stringify(result), {
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    if (body.action === 'read-status' || body.action === 'write-status') {
+      if (body.action === 'write-status') await this.state.storage.put('status', body.value);
+      const value = (await this.state.storage.get('status')) ?? null;
+      return new Response(JSON.stringify({ value }), {
         headers: { 'Content-Type': 'application/json' },
       });
     }

@@ -1,7 +1,7 @@
 name: GLM fallback check
 
-# Asks production to make one minimal call to the GLM fallback, daily and after
-# each deploy. Nothing else uses that fallback until the AI Gateway is down.
+# Reads the last result of the Worker's own GLM fallback check. Nothing else
+# uses that fallback until the AI Gateway is down.
 on:
   schedule:
     - cron: "17 7 * * *"
@@ -10,24 +10,20 @@ on:
     types: [completed]
   workflow_dispatch:
 
-permissions: {}
+permissions:
+  contents: read
 
 jobs:
   check:
     name: GLM fallback answers
     if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 25
     steps:
-      - name: Call the fallback check
+      - uses: actions/checkout@v4
+      - name: Read the last result
         env:
           BASE_URL: ${{ vars.WORKER_BASE_URL }}
-        run: |
-          status=$(curl -sS --max-time 60 -o body.json -w '%{http_code}' "${BASE_URL%/}/health/fallback") || status=000
-          body=$(head -c 500 body.json 2>/dev/null | tr -d '\r\n')
-          if [ "$status" = 200 ]; then
-            echo "::notice::GLM fallback OK: $body"
-          else
-            echo "::error::GLM fallback failed (HTTP $status): $body"
-            exit 1
-          fi
+          # After a deploy, wait for the Worker's cron (every 15 minutes) to check it.
+          NEWER_THAN: ${{ github.event.workflow_run.run_started_at }}
+        run: bash scripts/check-fallback.sh
