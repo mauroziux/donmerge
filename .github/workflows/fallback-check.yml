@@ -1,0 +1,33 @@
+name: GLM fallback check
+
+# Asks production to make one minimal call to the GLM fallback, daily and after
+# each deploy. Nothing else uses that fallback until the AI Gateway is down.
+on:
+  schedule:
+    - cron: "17 7 * * *"
+  workflow_run:
+    workflows: [Deploy]
+    types: [completed]
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  check:
+    name: GLM fallback answers
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Call the fallback check
+        env:
+          BASE_URL: ${{ vars.WORKER_BASE_URL }}
+        run: |
+          status=$(curl -sS --max-time 60 -o body.json -w '%{http_code}' "${BASE_URL%/}/health/fallback") || status=000
+          body=$(head -c 500 body.json 2>/dev/null | tr -d '\r\n')
+          if [ "$status" = 200 ]; then
+            echo "::notice::GLM fallback OK: $body"
+          else
+            echo "::error::GLM fallback failed (HTTP $status): $body"
+            exit 1
+          fi

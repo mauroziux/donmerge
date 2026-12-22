@@ -196,7 +196,7 @@ This ensures that:
 
 The model execution seam is intentionally separate from the durable Workflow seam:
 
-1. Resolve the ordered list: AI Gateway route when enabled, then direct GLM (`glm-5.4`) when configured, then `FALLBACK_MODEL`.
+1. Resolve the ordered list: AI Gateway route when enabled, then direct GLM (`glm-5.4`) when configured, then `FALLBACK_MODEL`. The `GLM fallback check` workflow calls `GET /health/fallback` daily and after each deploy, and fails when GLM does not answer.
 2. Give each model one initial prompt and one format-repair prompt when the structured result is invalid.
 3. Treat provider errors, timeouts, invalid JSON, and schema failures as model failures and move to the next model.
 4. After all models fail, fail the Workflow without replaying the already-exhausted model chain.

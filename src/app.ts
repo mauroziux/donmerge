@@ -6,6 +6,7 @@ import { CodeReviewWorkflow } from './workflows/code-review/code-review-workflow
 import { TriageProcessor } from './workflows/triage/processor';
 import { handlePushReview, handleTriage, handleJobStatus } from './api/routes';
 import { RateLimiter } from './api/rate-limit';
+import { checkGlmFallback } from './api/fallback-check';
 import { validateApiKey } from './api/auth';
 import { handleSentryWebhook } from './webhooks/sentry';
 import { handleCodeReviewQueue } from './queues/code-review-consumer';
@@ -34,6 +35,11 @@ const app = new FlueWorker<AppEnv>();
 
 app.get('/health', (c) => {
   return c.json({ ok: true, service: 'codex-review-webhook' });
+});
+
+app.get('/health/fallback', async (c) => {
+  const { status, body } = await checkGlmFallback(c.env);
+  return c.json(body, status);
 });
 
 app.post('/webhook/github', async (c) => {
