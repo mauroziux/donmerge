@@ -87,6 +87,7 @@ import { scopedMemoryEnabledForRepo } from './memory-rollout';
 import { citedLearningIds } from './memory-citations';
 import { destroySandbox, SANDBOX_SLEEP_AFTER } from '../../lib/sandbox-lifecycle';
 import { OpenCodeRuntime } from '../../lib/opencode-runtime';
+import { CHECKOUT_DIR, resolveArchiveUrl, unpackArchive } from '../../lib/repository-checkout';
 import { AllModelsFailedError, runReviewModels, DEFAULT_REVIEW_TOTAL_BUDGET_MS } from './review-model-runner';
 import { PrHeadChangedError } from './review-snapshot';
 import { ErrorCode } from './error-codes';
@@ -227,7 +228,12 @@ interface LlmReviewResult {
   result: ReviewResult;
   /** Prior DonMerge threads re-verification refuted on the current code. */
   withdrawnThreads?: WithdrawnThread[];
+  /** The repository could not be downloaded; the model only saw the diff. */
+  withoutRepository?: boolean;
 }
+
+/** The agent's working directory inside the sandbox. */
+const SANDBOX_WORKDIR = '/home/user';
 
 function riskTarget(prData: PrData) {
   const { owner, repo, prNumber, headSha, githubToken } = prData;
@@ -972,44 +978,61 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
     const sessionId = `review-${prData.owner}-${prData.repo}-${prData.prNumber}-${Date.now()}`;
     const sandbox = getSandbox(this.env.Sandbox, sessionId, { sleepAfter: SANDBOX_SLEEP_AFTER });
     const gatewayEnabled = aiGatewayEnabled(this.env);
-    const directProviderConfig = buildOpencodeConfig(this.env.KIMI_API_KEY, this.env.GLM_API_KEY);
-    const opencodeConfig = gatewayEnabled
-      ? {
-          providers: {
-            ...buildAiGatewayOpencodeConfig(this.env).providers,
-            ...directProviderConfig.providers,
-          },
-        }
-      : directProviderConfig;
+    const primaryModel = prData.model
+      ? parseModelConfig(prData.model)
+      : parseModelConfig(this.env.CODEX_MODEL);
+    const fallbackModel = resolveFallbackModel(this.env.FALLBACK_MODEL);
+    const models: ModelConfig[] = resolveReviewModels({
+      primaryModel,
+      gatewayModel: gatewayEnabled
+        ? { providerID: AI_GATEWAY_PROVIDER_ID, modelID: aiGatewayModelId(this.env.CF_AI_GATEWAY_ROUTE!) }
+        : undefined,
+      glmApiKey: this.env.GLM_API_KEY,
+      fallbackModel,
+    });
+
+    // The sandbox gets the keys of the models this run can use, and no other.
+    const usesProvider = (id: string) => models.some((model) => model.providerID === id);
+    const opencodeConfig = {
+      providers: {
+        ...(gatewayEnabled ? buildAiGatewayOpencodeConfig(this.env).providers : {}),
+        ...buildOpencodeConfig(
+          usesProvider('kimi') ? this.env.KIMI_API_KEY : undefined,
+          usesProvider('glm') ? this.env.GLM_API_KEY : undefined,
+        ).providers,
+      },
+    };
     const agent = new OpenCodeRuntime({
       sandbox,
-      workdir: '/home/user',
+      workdir: SANDBOX_WORKDIR,
       // Try the gateway first, then keep direct providers available when the
       // gateway hangs or its entire upstream chain is unavailable.
       opencodeConfig,
+      env: usesProvider('openai') && this.env.OPENAI_API_KEY ? { OPENAI_API_KEY: this.env.OPENAI_API_KEY } : {},
     });
 
     try {
-      await sandbox.setEnvVars({
-        OPENAI_API_KEY: this.env.OPENAI_API_KEY,
-        KIMI_API_KEY: this.env.KIMI_API_KEY,
-        GLM_API_KEY: this.env.GLM_API_KEY,
-        GITHUB_TOKEN: prData.githubToken,
-      });
-      await agent.setup();
+      // A review without the repository is worse, not useless: go on with the
+      // diff and say so in the published review.
+      let checkoutDir: string | undefined;
+      try {
+        const startedAt = Date.now();
+        const archiveUrl = await resolveArchiveUrl({
+          owner: prData.owner,
+          repo: prData.repo,
+          sha: prData.headSha,
+          token: prData.githubToken,
+        });
+        await unpackArchive(sandbox, SANDBOX_WORKDIR, archiveUrl);
+        checkoutDir = CHECKOUT_DIR;
+        console.log('[checkout] repository ready', { durationMs: Date.now() - startedAt });
+      } catch (error) {
+        console.warn('[checkout] reviewing without the repository', {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
 
-      const primaryModel = prData.model
-        ? parseModelConfig(prData.model)
-        : parseModelConfig(this.env.CODEX_MODEL);
-      const fallbackModel = resolveFallbackModel(this.env.FALLBACK_MODEL);
-      const models: ModelConfig[] = resolveReviewModels({
-        primaryModel,
-        gatewayModel: gatewayEnabled
-          ? { providerID: AI_GATEWAY_PROVIDER_ID, modelID: aiGatewayModelId(this.env.CF_AI_GATEWAY_ROUTE!) }
-          : undefined,
-        glmApiKey: this.env.GLM_API_KEY,
-        fallbackModel,
-      });
+      await agent.setup();
 
       const promptErrorHint =
         'Your previous response was invalid. Produce valid JSON matching the schema. ' +
@@ -1093,6 +1116,7 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
             secondPass: extra?.secondPass,
             adversarial: this.env.DONMERGE_ADVERSARIAL_PROMPT === 'true',
             fileContents: await loadFileContext(chunk.map((file) => file.filename)),
+            checkoutDir,
           }
         );
       };
@@ -1203,6 +1227,7 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
           filePatches: preparedFiles.filePatches,
           result,
           fileContents,
+          checkoutDir,
           verifySuggestions: true,
           deadlineMs,
         });
@@ -1233,6 +1258,7 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
               })),
             fileContents,
             filePatches: preparedFiles.filePatches,
+            checkoutDir,
             deadlineMs,
           });
           if (withdrawnThreads.length > 0) {
@@ -1268,7 +1294,7 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
         }
       }
 
-      return { preparedFiles, result, withdrawnThreads };
+      return { preparedFiles, result, withdrawnThreads, withoutRepository: !checkoutDir };
     } catch (error) {
       if (error instanceof AllModelsFailedError) {
         // A dead sandbox DO reads as a failure on every model (e.g. "this
@@ -1545,6 +1571,9 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
     const approve = mergeRisk !== undefined && mergeRisk.level < 3 && autoApproveEnabled(this.env, owner, repo);
 
     const reviewNotes = [
+      ...(llmResult.withoutRepository
+        ? ['The repository could not be downloaded for this run, so findings were checked against the diff and the affected files only.']
+        : []),
       ...(mergeRisk ? [formatMergeRisk(mergeRisk)] : []),
       ...(missingPolicyFiles.length ? [formatMissingPolicyFiles(missingPolicyFiles)] : []),
       ...(gated.review.qualityFilterPending

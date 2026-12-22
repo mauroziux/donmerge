@@ -3,10 +3,19 @@ import type { AddressInfo } from 'node:net';
 
 export interface ModelRequest {
   authorization?: string;
-  body: { model: string; messages: Array<{ role: string; content: unknown }>; thinking?: unknown; reasoning_effort?: unknown };
+  body: {
+    model: string;
+    messages: Array<{ role: string; content: unknown }>;
+    tools?: Array<{ function: { name: string } }>;
+    thinking?: unknown;
+    reasoning_effort?: unknown;
+  };
 }
 
-type Reply = { text: string } | { status: number; error: string };
+type Reply =
+  | { text: string }
+  | { tool: string; args: Record<string, unknown> }
+  | { status: number; error: string };
 
 /** OpenAI-compatible chat completions server that answers from a script. */
 export class FakeModel {
@@ -45,8 +54,19 @@ export class FakeModel {
           choices: [{ index: 0, delta, finish_reason: finish }],
         })}\n\n`;
       response.writeHead(200, { 'Content-Type': 'text/event-stream' });
-      response.write(chunk({ role: 'assistant', content: reply.text }, null));
-      response.write(chunk({}, 'stop'));
+      if ('tool' in reply) {
+        const call = {
+          index: 0,
+          id: `call_${this.requests.length}`,
+          type: 'function',
+          function: { name: reply.tool, arguments: JSON.stringify(reply.args) },
+        };
+        response.write(chunk({ role: 'assistant', tool_calls: [call] }, null));
+        response.write(chunk({}, 'tool_calls'));
+      } else {
+        response.write(chunk({ role: 'assistant', content: reply.text }, null));
+        response.write(chunk({}, 'stop'));
+      }
       response.end('data: [DONE]\n\n');
     });
     await new Promise<void>((resolve) => this.server!.listen(0, '0.0.0.0', resolve));

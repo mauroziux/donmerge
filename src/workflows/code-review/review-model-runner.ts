@@ -13,6 +13,7 @@ import {
 } from './processor-utils';
 import type { ModelConfig } from '../../lib/llm-providers';
 import type { OpenCodeRuntime } from '../../lib/opencode-runtime';
+import { stripCheckoutPrefix } from '../../lib/repository-checkout';
 
 // Must stay well below the run-llm-review step timeout: when this equals/exceeds
 // it, the step dies before a timed-out model can fall back to the next one and
@@ -116,7 +117,12 @@ function parseValidatedReview(response: string):
     const parsed = safeJsonParse<ReviewResult>(response);
     const validation = validateReviewResult(parsed);
     if (validation.valid) {
-      return { result: parsed };
+      return {
+        result: {
+          ...parsed,
+          lineComments: parsed.lineComments.map((comment) => ({ ...comment, path: stripCheckoutPrefix(comment.path) })),
+        },
+      };
     }
     return { reason: validation.reason ?? 'invalid review output' };
   } catch (error) {
