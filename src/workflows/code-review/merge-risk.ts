@@ -10,7 +10,8 @@
  * repository traced to the fixes they later needed (see README):
  *   - size: PRs over 400 changed code lines were 27% of the total and caused
  *     two thirds of the traced bugs. By far the best predictor.
- *   - impact: money, access, data and deployment. Small changes there rarely
+ *   - impact: money, access, data and deployment. Access is also read from the
+ *     changed lines, since those checks live in ordinary code. Small changes there rarely
  *     broke, but a mistake is expensive or cannot be undone.
  *   - the review itself found a blocker, or did not read all the code.
  *
@@ -82,6 +83,34 @@ const CRITICAL_WORDS: Array<[Set<string>, string]> = [
   [new Set(['auth', 'oauth', 'sso', 'authentication', 'authorization', 'login', 'password', 'passwords', 'permission', 'permissions', 'impersonate', 'impersonation', 'credentials', 'secrets', 'encryption']), 'authentication or permissions'],
 ];
 
+/**
+ * Lines that decide who may do what, or to which tenant's records. Paths miss
+ * these: such checks live in ordinary controllers, routes and components.
+ */
+const ACCESS_CHECK = new RegExp(
+  [
+    String.raw`\bauthorize(?:Resource|ForUser)?\s*\(|\bGate::|@can(?:not|any)?\b|(?:->|\.)(?:can|cannot|canAny)\(`,
+    String.raw`\bmiddleware\b.*['"](?:can:|auth|role|permission|signed|verified)|['"](?:can|auth|role|permission):[^'"]+['"]`,
+    String.raw`\babort(?:_if|_unless)?\s*\(.*\b(?:401|403|404)\b`,
+    String.raw`\b(?:has(?:Any)?(?:Role|Permission)\w*|is_?super_?admin|is_?admin|isAuthori[sz]ed|require(?:Auth|Role|Admin|Permission)\w*)\b`,
+    String.raw`\bscopeBindings\b|\bwithoutScopedBindings\b|\bwithoutGlobalScopes?\b|\bRule::exists\(.*->where\(`,
+  ].join('|'),
+  'i'
+);
+const COMMENT_LINE = /^\s*(?:\*|\/[/*]|#(?!\[)|<!--|\{\{--)/;
+
+/** Added, removed or altered, but not merely moved or re-indented. */
+function changesAccessCheck(patch: string): boolean {
+  const checks = (side: string) =>
+    patch
+      .split('\n')
+      .filter((line) => line[0] === side && !COMMENT_LINE.test(line.slice(1)) && ACCESS_CHECK.test(line))
+      .map((line) => line.slice(1).trim())
+      .sort()
+      .join('\n');
+  return checks('+') !== checks('-');
+}
+
 const words = (path: string) =>
   path.replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase().split(/[^a-z0-9]+/);
 
@@ -134,6 +163,7 @@ export function assessPathRisk(files: MergeRiskFile[], options: PathRiskOptions 
     lines += file.changes ?? (file.patch ?? '').split('\n').filter((line) => /^[+-]/.test(line)).length;
     const reason = names.map(criticalCode).find(Boolean);
     if (reason) flag(reason);
+    else if (file.patch && changesAccessCheck(file.patch)) flag('access check changed');
   }
 
   const reasons = [...critical].map(([reason, paths]) =>
