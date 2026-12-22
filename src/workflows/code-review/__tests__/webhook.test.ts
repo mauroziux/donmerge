@@ -13,7 +13,8 @@ vi.mock('../github-auth', () => ({
   resolveGitHubToken: vi.fn(),
 }));
 
-vi.mock('../triggers', () => ({
+vi.mock('../triggers', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../triggers')>()),
   parseTrigger: vi.fn(),
 }));
 
@@ -554,6 +555,35 @@ describe('processGitHubCodeReviewWebhook feedback branch', () => {
     expect(vi.mocked(classifyCommandIntent)).toHaveBeenCalledWith(expect.anything(), body);
     expect(startReview).not.toHaveBeenCalled();
     expect(mockedHandleCommentFeedback).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['@donmerge', undefined],
+    [' @DonMerge\r\n', undefined],
+    ['@mybot', '@mybot'],
+  ])('starts the review on a bare tag without asking the model: %j', async (body, tag) => {
+    const create = vi.fn().mockResolvedValue(undefined);
+    const startReview = vi.fn().mockResolvedValue({ started: true, reason: 'started' });
+    mockedGetReviewProcessor.mockReturnValue({ startReview } as never);
+    vi.mocked(classifyCommandIntent).mockResolvedValue('question');
+
+    await processGitHubCodeReviewWebhook(
+      { ...mockEnv, REVIEW_TRIGGER: tag, CODE_REVIEW_WORKFLOW: { create } as never },
+      { ...baseContext, retrigger: true, commentId: 99, commentType: 'issue', commentBody: body }
+    );
+
+    expect(vi.mocked(classifyCommandIntent)).not.toHaveBeenCalled();
+    expect(create).toHaveBeenCalledOnce();
+  });
+
+  it.each(['@donmerge?', '@donmerge why?'])('still asks the model about %j', async (body) => {
+    const startReview = vi.fn();
+    mockedGetReviewProcessor.mockReturnValue({ startReview } as never);
+    vi.mocked(classifyCommandIntent).mockResolvedValue('question');
+    await processGitHubCodeReviewWebhook(mockEnv, {
+      ...baseContext, retrigger: true, commentId: 99, commentType: 'issue', commentBody: body,
+    });
+    expect(startReview).not.toHaveBeenCalled();
   });
 
   it('starts the review when a command-shaped trigger reads as a directive', async () => {
