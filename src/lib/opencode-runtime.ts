@@ -15,6 +15,7 @@ export const OPENCODE_PORT = 48765;
 export const OPENCODE_MAJOR_VERSION = 2;
 
 const STARTUP_TIMEOUT_MS = 180_000;
+const STARTING_RETRY_MS = 250;
 const DEFAULT_POLL_INTERVAL_MS = 10_000;
 /** Safety net only: callers bound every prompt with their own, shorter timeout. */
 const MAX_PROMPT_MS = 60 * 60_000;
@@ -94,6 +95,7 @@ export class OpenCodeRuntime {
   /** Start the server and check that it is the OpenCode version this code speaks to. */
   async setup(): Promise<void> {
     const { sandbox, workdir, opencodeConfig } = this.options;
+    const deadline = Date.now() + STARTUP_TIMEOUT_MS;
     const process = await sandbox.startProcess(
       `cd ${workdir} && opencode serve --port ${OPENCODE_PORT} --hostname 0.0.0.0`,
       {
@@ -127,7 +129,14 @@ export class OpenCodeRuntime {
       });
     }
 
-    const response = await this.request('GET', '/api/info');
+    // The port opens, and answers 401, before the server can serve requests:
+    // until then it answers authenticated requests with 503.
+    let response = await this.request('GET', '/api/info');
+    while (response.status === 503) {
+      if (Date.now() > deadline) throw new Error('OpenCode server failed to start: still answering HTTP 503');
+      await new Promise((resolve) => setTimeout(resolve, STARTING_RETRY_MS));
+      response = await this.request('GET', '/api/info');
+    }
     const version = response.ok
       ? ((await response.json().catch(() => null)) as { version?: string } | null)?.version
       : undefined;
