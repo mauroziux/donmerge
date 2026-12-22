@@ -12,7 +12,6 @@ import { WorkflowEntrypoint } from 'cloudflare:workers';
 import type { WorkflowEvent, WorkflowStep } from 'cloudflare:workers';
 import { NonRetryableError } from 'cloudflare:workflows';
 import { getSandbox } from '@cloudflare/sandbox';
-import { FlueRuntime } from '@flue/cloudflare';
 
 import type {
   WorkerEnv,
@@ -87,6 +86,7 @@ import { buildMemoryContext, getPatternWeights, isMissingMemorySchema } from './
 import { scopedMemoryEnabledForRepo } from './memory-rollout';
 import { citedLearningIds } from './memory-citations';
 import { destroySandbox, SANDBOX_SLEEP_AFTER } from '../../lib/sandbox-lifecycle';
+import { OpenCodeRuntime } from '../../lib/opencode-runtime';
 import { AllModelsFailedError, runReviewModels, DEFAULT_REVIEW_TOTAL_BUDGET_MS } from './review-model-runner';
 import { PrHeadChangedError } from './review-snapshot';
 import { ErrorCode } from './error-codes';
@@ -937,7 +937,7 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
   }
 
   /**
-   * Step 3: Run LLM review via Sandbox + Flue.
+   * Step 3: Run LLM review via Sandbox + OpenCode.
    *
    * The review-model-runner owns model ordering and format retries. This module
    * owns only memory/config loading, sandbox lifecycle, and prompt construction.
@@ -975,15 +975,14 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
     const directProviderConfig = buildOpencodeConfig(this.env.KIMI_API_KEY, this.env.GLM_API_KEY);
     const opencodeConfig = gatewayEnabled
       ? {
-          provider: {
-            ...buildAiGatewayOpencodeConfig(this.env).provider,
-            ...directProviderConfig.provider,
+          providers: {
+            ...buildAiGatewayOpencodeConfig(this.env).providers,
+            ...directProviderConfig.providers,
           },
         }
       : directProviderConfig;
-    const flue = new FlueRuntime({
+    const agent = new OpenCodeRuntime({
       sandbox,
-      sessionId,
       workdir: '/home/user',
       // Try the gateway first, then keep direct providers available when the
       // gateway hangs or its entire upstream chain is unavailable.
@@ -997,7 +996,7 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
         GLM_API_KEY: this.env.GLM_API_KEY,
         GITHUB_TOKEN: prData.githubToken,
       });
-      await flue.setup();
+      await agent.setup();
 
       const primaryModel = prData.model
         ? parseModelConfig(prData.model)
@@ -1104,7 +1103,7 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
         chunkCount: chunks.length,
         deadlineMs: verifyEnabled ? deadlineMs - VERIFICATION_RESERVE_MS : deadlineMs,
         runChunk: async (index) => runReviewModels({
-          flue,
+          agent,
           prompt: await buildChunkPrompt(index),
           promptErrorHint,
           models,
@@ -1152,7 +1151,7 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
           reasons: risk.reasons,
         });
         const second = await runReviewModels({
-          flue,
+          agent,
           prompt: await buildChunkPrompt(0, { secondPass: true }),
           promptErrorHint,
           models,
@@ -1171,7 +1170,7 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
       let withdrawnThreads: WithdrawnThread[] = [];
       if (verifyEnabled) {
         const promptFn = (p: string, opts: unknown) =>
-          flue.client.prompt(p, opts as never) as Promise<string>;
+          agent.client.prompt(p, opts as never) as Promise<string>;
         const reviewedPaths = new Set(preparedFiles.filePatches.map((file) => file.filename));
         const reraised = (comment: PreviousComment) => result.lineComments.some((current) =>
           current.path === comment.path &&

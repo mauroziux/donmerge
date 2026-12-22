@@ -8,7 +8,7 @@ vi.mock('cloudflare:workers', () => ({
 }));
 vi.mock('cloudflare:workflows', () => ({ NonRetryableError: class extends Error {} }));
 vi.mock('@cloudflare/sandbox', () => ({ getSandbox: vi.fn() }));
-vi.mock('@flue/cloudflare', () => ({ FlueRuntime: class {} }));
+vi.mock('../../../lib/opencode-runtime', () => ({ OpenCodeRuntime: class {} }));
 vi.mock('../github-auth', async (original) => ({ ...(await original<object>()), resolveGitHubToken: async () => 't' }));
 
 const mockFetch = vi.fn();

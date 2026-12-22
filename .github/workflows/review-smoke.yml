@@ -1,0 +1,26 @@
+name: Review smoke test
+
+# Builds the sandbox image and runs one review in it, with a scripted model in
+# place of the provider. CI and both deploys call it, so an OpenCode version
+# that cannot run a review never reaches production.
+on:
+  workflow_call:
+
+jobs:
+  review:
+    name: Run a review in the sandbox image
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - run: npm ci
+      - name: Build the sandbox image
+        run: docker build -t donmerge-sandbox .
+      - name: Run the review
+        run: npm run smoke:review
+        env:
+          SMOKE_IMAGE: donmerge-sandbox

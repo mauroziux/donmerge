@@ -345,16 +345,6 @@ interface Queue<T = unknown> {
 }
 
 // ── @flue/cloudflare shim ────────────────────────────────────────────────────
-declare module '@flue/cloudflare' {
-  export class FlueRuntime {
-    constructor(options: Record<string, unknown>);
-    setup(): Promise<void>;
-    client: {
-      prompt(prompt: string, options: Record<string, unknown>): Promise<string>;
-    };
-  }
-}
-
 declare module '@flue/cloudflare/worker' {
   export class FlueWorker<Env = unknown> {
     get(path: string, handler: (c: any) => any): void;

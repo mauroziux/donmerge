@@ -5,7 +5,12 @@ on:
     branches: [develop]
 
 jobs:
+  review-smoke:
+    name: Review smoke test
+    uses: ./.github/workflows/review-smoke.yml
+
   deploy:
+    needs: review-smoke
     name: Deploy to Cloudflare Workers (staging)
     runs-on: ubuntu-latest
     steps:

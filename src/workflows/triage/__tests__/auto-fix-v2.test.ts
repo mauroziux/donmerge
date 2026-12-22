@@ -98,7 +98,7 @@ function makeDeps(sandboxResponses: string[] = []): {
   addResponses: (extra: string[]) => void;
 } {
   const { sandbox, commands, addResponses } = createMockSandbox(sandboxResponses);
-  return { deps: { sandbox, flue: {} }, commands, addResponses };
+  return { deps: { sandbox }, commands, addResponses };
 }
 
 /** Create a mock fetch response for a successful GitHub API call. */
@@ -648,7 +648,7 @@ describe('runAutoFixV2 — coverage gaps', () => {
       }),
       setEnvVars: vi.fn(async () => {}),
     };
-    const deps = { sandbox, flue: {} };
+    const deps = { sandbox };
 
     // Agent immediately gives up
     mockFetch.mockResolvedValueOnce(
@@ -674,7 +674,7 @@ describe('runAutoFixV2 — coverage gaps', () => {
       }),
       setEnvVars: vi.fn(async () => {}),
     };
-    const deps = { sandbox, flue: {} };
+    const deps = { sandbox };
 
     const result = await runAutoFixV2(context, testEnv, deps);
 
@@ -767,7 +767,7 @@ describe('runAutoFixV2 — path resolution', () => {
       return { success: true, exitCode: 0, stdout: resp, stderr: '' };
     });
 
-    const deps = { sandbox, flue: {} };
+    const deps = { sandbox };
 
     mockFetch.mockResolvedValueOnce(
       openaiOk(JSON.stringify({ action: 'cannot_fix', reason: 'Test' }))
@@ -812,7 +812,7 @@ describe('runAutoFixV2 — path resolution', () => {
       return { success: true, exitCode: 0, stdout: resp, stderr: '' };
     });
 
-    const deps = { sandbox, flue: {} };
+    const deps = { sandbox };
 
     mockFetch
       // Agent reports wrong file path
@@ -865,7 +865,7 @@ describe('runAutoFixV2 — path resolution', () => {
       return { success: true, exitCode: 0, stdout: '', stderr: '' };
     });
 
-    const deps = { sandbox, flue: {} };
+    const deps = { sandbox };
 
     mockFetch
       // Agent says done with both files
@@ -934,7 +934,7 @@ describe('runAutoFixV2 — edit action', () => {
       return { success: true, exitCode: 0, stdout: '', stderr: '' };
     });
 
-    const deps = { sandbox, flue: {} };
+    const deps = { sandbox };
 
     mockFetch
       // Agent step 1: edit action
@@ -997,7 +997,7 @@ describe('runAutoFixV2 — edit action', () => {
       return { success: true, exitCode: 0, stdout: '', stderr: '' };
     });
 
-    const deps = { sandbox, flue: {} };
+    const deps = { sandbox };
 
     mockFetch
       // Agent tries path traversal via edit
@@ -1044,7 +1044,7 @@ describe('runAutoFixV2 — edit action', () => {
       return { success: true, exitCode: 0, stdout: '', stderr: '' };
     });
 
-    const deps = { sandbox, flue: {} };
+    const deps = { sandbox };
 
     // Create content larger than 2 MB
     const hugeContent = 'x'.repeat(2 * 1024 * 1024 + 1);
@@ -1110,7 +1110,7 @@ describe('runAutoFixV2 — edit action', () => {
       return { success: true, exitCode: 0, stdout: '', stderr: '' };
     });
 
-    const deps = { sandbox, flue: {} };
+    const deps = { sandbox };
 
     mockFetch
       // Agent edits with tricky content
@@ -1196,7 +1196,7 @@ describe('runAutoFixV2 — edit action', () => {
       return { success: true, exitCode: 0, stdout: '', stderr: '' };
     });
 
-    const deps = { sandbox, flue: {} };
+    const deps = { sandbox };
 
     mockFetch
       // Agent edits a file
@@ -1246,7 +1246,7 @@ describe('runAutoFixV2 — edit action', () => {
       return { success: true, exitCode: 0, stdout: '', stderr: '' };
     });
 
-    const deps = { sandbox, flue: {} };
+    const deps = { sandbox };
 
     mockFetch
       // Agent edits a file
@@ -1351,7 +1351,7 @@ describe('runAutoFixV2 — Unicode file content', () => {
       return { success: true, exitCode: 0, stdout: '', stderr: '' };
     });
 
-    const deps = { sandbox, flue: {} };
+    const deps = { sandbox };
 
     mockFetch
       // Agent done
@@ -1411,7 +1411,7 @@ describe('runAutoFixV2 — Unicode file content', () => {
       return { success: true, exitCode: 0, stdout: '', stderr: '' };
     });
 
-    const deps = { sandbox, flue: {} };
+    const deps = { sandbox };
 
     mockFetch
       .mockResolvedValueOnce(openaiOk(JSON.stringify({
@@ -1705,7 +1705,7 @@ describe('runAutoFixV2 — PR dedup paths', () => {
       }),
       setEnvVars: vi.fn(async () => {}),
     };
-    const deps = { sandbox, flue: {} };
+    const deps = { sandbox };
 
     const result = await runAutoFixV2(context, envWithDb, deps);
 

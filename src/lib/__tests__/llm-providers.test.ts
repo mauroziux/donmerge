@@ -81,9 +81,9 @@ describe('llm-providers', () => {
 
   it('builds an OpenCode provider entry for Kimi K3 with the Kimi baseURL', () => {
     const config = buildKimiProviderConfig('sk-kimi-123');
-    expect(config.npm).toBe('@ai-sdk/openai-compatible');
-    expect((config.options as Record<string, unknown>).baseURL).toBe(KIMI_BASE_URL);
-    expect((config.options as Record<string, unknown>).apiKey).toBe('sk-kimi-123');
+    expect(config.package).toBe('aisdk:@ai-sdk/openai-compatible');
+    expect((config.settings as Record<string, unknown>).baseURL).toBe(KIMI_BASE_URL);
+    expect((config.settings as Record<string, unknown>).apiKey).toBe('sk-kimi-123');
     expect((config.models as Record<string, unknown>).k3).toBeDefined();
   });
 
@@ -91,9 +91,9 @@ describe('llm-providers', () => {
 
   it('builds an OpenCode provider entry for GLM 5.2 with the GLM baseURL', () => {
     const config = buildGlmProviderConfig('sk-glm-123');
-    expect(config.npm).toBe('@ai-sdk/openai-compatible');
-    expect((config.options as Record<string, unknown>).baseURL).toBe(GLM_BASE_URL);
-    expect((config.options as Record<string, unknown>).apiKey).toBe('sk-glm-123');
+    expect(config.package).toBe('aisdk:@ai-sdk/openai-compatible');
+    expect((config.settings as Record<string, unknown>).baseURL).toBe(GLM_BASE_URL);
+    expect((config.settings as Record<string, unknown>).apiKey).toBe('sk-glm-123');
     expect((config.models as Record<string, unknown>)['5.2']).toBeDefined();
   });
 
@@ -101,27 +101,27 @@ describe('llm-providers', () => {
 
   it('builds a full opencodeConfig registering the kimi provider when a key is present', () => {
     const opencodeConfig = buildOpencodeConfig('sk-kimi-123');
-    expect(opencodeConfig.provider).toBeDefined();
-    expect(opencodeConfig.provider.kimi).toBeDefined();
+    expect(opencodeConfig.providers).toBeDefined();
+    expect(opencodeConfig.providers.kimi).toBeDefined();
     expect(
-      ((opencodeConfig.provider.kimi as Record<string, unknown>).options as Record<string, unknown>).baseURL
+      ((opencodeConfig.providers.kimi as Record<string, unknown>).settings as Record<string, unknown>).baseURL
     ).toBe(KIMI_BASE_URL);
   });
 
   it('builds a full opencodeConfig registering both kimi and glm providers when keys are present', () => {
     const opencodeConfig = buildOpencodeConfig('sk-kimi-123', 'sk-glm-123');
-    expect(opencodeConfig.provider).toBeDefined();
-    expect(opencodeConfig.provider.kimi).toBeDefined();
-    expect(opencodeConfig.provider.glm).toBeDefined();
+    expect(opencodeConfig.providers).toBeDefined();
+    expect(opencodeConfig.providers.kimi).toBeDefined();
+    expect(opencodeConfig.providers.glm).toBeDefined();
     expect(
-      ((opencodeConfig.provider.glm as Record<string, unknown>).options as Record<string, unknown>).baseURL
+      ((opencodeConfig.providers.glm as Record<string, unknown>).settings as Record<string, unknown>).baseURL
     ).toBe(GLM_BASE_URL);
   });
 
   it('returns an empty provider map when no keys are configured', () => {
-    expect(buildOpencodeConfig(undefined, undefined)).toEqual({ provider: {} });
-    expect(buildOpencodeConfig('', '')).toEqual({ provider: {} });
-    expect(buildOpencodeConfig('   ', '   ')).toEqual({ provider: {} });
+    expect(buildOpencodeConfig(undefined, undefined)).toEqual({ providers: {} });
+    expect(buildOpencodeConfig('', '')).toEqual({ providers: {} });
+    expect(buildOpencodeConfig('   ', '   ')).toEqual({ providers: {} });
   });
 
   // ── resolveFallbackModel ───────────────────────────────────────────────────
@@ -251,12 +251,12 @@ describe('AI Gateway integration', () => {
       CF_AI_GATEWAY_TOKEN: 'cfut_token',
       CF_AI_GATEWAY_ROUTE: 'route-123',
     });
-    expect(config.provider).toHaveProperty(AI_GATEWAY_PROVIDER_ID);
-    const provider = (config.provider as Record<string, any>)[AI_GATEWAY_PROVIDER_ID];
-    expect(provider.options.baseURL).toBe(
+    expect(config.providers).toHaveProperty(AI_GATEWAY_PROVIDER_ID);
+    const provider = (config.providers as Record<string, any>)[AI_GATEWAY_PROVIDER_ID];
+    expect(provider.settings.baseURL).toBe(
       'https://gateway.ai.cloudflare.com/v1/acct/gw/compat'
     );
-    expect(provider.options.apiKey).toBe('cfut_token');
+    expect(provider.settings.apiKey).toBe('cfut_token');
     expect(provider.models).toHaveProperty('dynamic/route-123');
   });
 
@@ -283,9 +283,9 @@ describe('buildAiGatewayProviderConfig — thinking disabled', () => {
       'https://gateway.ai.cloudflare.com/v1/acct/donmerge-production/compat',
       'donmerge-text-fallback'
     );
-    const models = config.models as Record<string, { name: string; options?: Record<string, unknown> }>;
+    const models = config.models as Record<string, { name: string; body?: Record<string, unknown> }>;
     const model = models['dynamic/donmerge-text-fallback'];
-    expect(model.options?.thinking).toEqual({ type: 'disabled' });
+    expect(model.body?.thinking).toEqual({ type: 'disabled' });
   });
 });
 

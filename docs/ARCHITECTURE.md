@@ -40,7 +40,7 @@ graph TD
         end
 
         subgraph Sandbox ["Sandbox Container"]
-            FLUE["Flue Runtime<br/>OpenCode Server"]
+            FLUE["OpenCode Runtime<br/>OpenCode 2 Server"]
         end
     end
 
@@ -78,7 +78,7 @@ graph TD
 | **ReviewProcessor DO** | Stores review context and status, provides RPC methods for workflow. Does NOT execute the review — that's the workflow's job. |
 | **CodeReviewWorkflow** | 4-step durable pipeline: fetch PR data → prepare files → run LLM review → publish review. Owns phase orchestration and sandbox/config/prompt setup, while model ordering and output repair live in `review-model-runner.ts`. |
 | **review-model-runner** | Runs the quality-preserving model chain. Each model gets one format-repair prompt; provider/output failures fall through to the next model. Exhausted model failures become non-retryable at the Workflow seam. |
-| **Sandbox + Flue** | Cloudflare container running OpenCode. It registers Kimi Code as an OpenAI-compatible `kimi` provider for primary reviews and retains direct providers for fallback. |
+| **Sandbox + OpenCode** | Cloudflare container running OpenCode. It registers Kimi Code as an OpenAI-compatible `kimi` provider for primary reviews and retains direct providers for fallback. |
 | **RateLimiter DO** | Enforces API rate limits for Push API keys (per-key: 30 req/min for live, 10 req/min for test). |
 | **TriageProcessor DO** | Handles Sentry error triage — root cause analysis and auto-fix PR creation. |
 
@@ -94,7 +94,7 @@ sequenceDiagram
     participant DO as ReviewProcessor DO
     participant WF as CodeReviewWorkflow
     participant GA as GitHub API
-    participant SB as Sandbox + Flue
+    participant SB as Sandbox + OpenCode
     participant KIMI as Kimi Code API
     participant OAI as OpenAI API (fallback)
 
@@ -128,7 +128,7 @@ sequenceDiagram
 
     rect rgb(255, 248, 240)
         Note over WF,OAI: Step 3: run-llm-review
-        WF->>SB: Provision sandbox + Flue runtime
+        WF->>SB: Provision sandbox + OpenCode server
         WF->>SB: Inject KIMI_API_KEY + OPENAI_API_KEY
         WF->>SB: Resolve ordered models
         SB->>KIMI: Prompt primary model (default: kimi/k3)
@@ -474,7 +474,7 @@ DonMerge supports two LLM routing modes:
 
 **1. Per-provider mode (default).** `CODEX_MODEL` selects the primary model (`kimi/k3` by default, a custom OpenCode provider using Kimi Code's OpenAI-compatible endpoint). `FALLBACK_MODEL` defaults to `openai/gpt-4o` and is attempted if the primary fails. The app-layer fallback list (primary → GLM → OpenAI) is built in code.
 
-**2. AI Gateway mode.** When `CF_AI_GATEWAY_URL` + `CF_AI_GATEWAY_TOKEN` + `CF_AI_GATEWAY_ROUTE` are set, ALL LLM traffic (code review and triage, both the Flue/OpenCode sandbox path and the direct-fetch auto-fix path) routes through a single Cloudflare AI Gateway route. The gateway's routing config owns the fallback chain (e.g. DeepSeek v4 Flash → GLM 5.2 → Gemini Flash 3.6), retries, and caching — collapsing the per-provider fallback into one infra-managed endpoint. In this mode a single `aigateway` provider is registered and the app-layer fallback is disabled. See [docs/PULLFROG-GAP-CLOSURES.md](./PULLFROG-GAP-CLOSURES.md) for the invocation format and provisioning reference.
+**2. AI Gateway mode.** When `CF_AI_GATEWAY_URL` + `CF_AI_GATEWAY_TOKEN` + `CF_AI_GATEWAY_ROUTE` are set, ALL LLM traffic (code review and triage, both the OpenCode sandbox path and the direct-fetch auto-fix path) routes through a single Cloudflare AI Gateway route. The gateway's routing config owns the fallback chain (e.g. DeepSeek v4 Flash → GLM 5.2 → Gemini Flash 3.6), retries, and caching — collapsing the per-provider fallback into one infra-managed endpoint. In this mode a single `aigateway` provider is registered and the app-layer fallback is disabled. See [docs/PULLFROG-GAP-CLOSURES.md](./PULLFROG-GAP-CLOSURES.md) for the invocation format and provisioning reference.
 
 The model provider is independent of DonMerge's review quality gate: every response still passes JSON validation, normalization, quality filtering, severity calibration, and issue matching before publication.
 

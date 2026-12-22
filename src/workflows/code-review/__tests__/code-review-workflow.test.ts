@@ -31,8 +31,8 @@ vi.mock('cloudflare:workflows', () => ({
 
 vi.mock('@cloudflare/sandbox', () => ({ getSandbox: vi.fn() }));
 
-vi.mock('@flue/cloudflare', () => ({
-  FlueRuntime: class {
+vi.mock('../../../lib/opencode-runtime', () => ({
+  OpenCodeRuntime: class {
     constructor(_opts: unknown) {}
   },
 }));

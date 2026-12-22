@@ -1,0 +1,69 @@
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { OPENCODE_PORT, type OpenCodeSandbox } from '../src/lib/opencode-runtime';
+
+const CONTAINER = `donmerge-smoke-${process.pid}`;
+
+/**
+ * Stand-in for the Cloudflare Sandbox: runs commands in the sandbox image when
+ * SMOKE_IMAGE is set (what CI does), or directly on this machine otherwise.
+ */
+export class LocalSandbox implements OpenCodeSandbox {
+  private readonly image = process.env.SMOKE_IMAGE;
+  private readonly home = mkdtempSync(join(tmpdir(), 'donmerge-smoke-'));
+  private child?: ChildProcess;
+
+  /** How the server reaches this machine. */
+  readonly host = this.image ? 'host.docker.internal' : '127.0.0.1';
+  readonly workdir = this.image ? '/home/user' : this.home;
+
+  async startProcess(command: string, options?: { env?: Record<string, string> }) {
+    const env = options?.env ?? {};
+    this.child = this.image
+      ? spawn('docker', [
+          'run', '--rm', '--name', CONTAINER, '--entrypoint', 'bash',
+          '-p', `${OPENCODE_PORT}:${OPENCODE_PORT}`,
+          '--add-host', 'host.docker.internal:host-gateway',
+          ...Object.keys(env).flatMap((name) => ['-e', name]),
+          this.image, '-c', command,
+        ], { env: { ...process.env, ...env } })
+      : spawn('bash', ['-c', `exec bash -c '${command.replace('&& ', '&& exec ')}'`], {
+          env: { PATH: process.env.PATH, HOME: this.home, ...env },
+        });
+    let stdout = '';
+    let stderr = '';
+    this.child.stdout?.on('data', (data) => (stdout += data));
+    this.child.stderr?.on('data', (data) => (stderr += data));
+
+    return {
+      getLogs: async () => ({ stdout, stderr }),
+      waitForPort: async (
+        port: number,
+        wait: { path: string; status: { min: number; max: number }; timeout: number },
+      ) => {
+        const deadline = Date.now() + wait.timeout;
+        while (Date.now() < deadline) {
+          if (this.child?.exitCode != null) throw new Error(`process exited with code ${this.child.exitCode}`);
+          const status = await fetch(`http://127.0.0.1:${port}${wait.path}`).then((r) => r.status, () => 0);
+          if (status >= wait.status.min && status <= wait.status.max) return;
+          await new Promise((resolve) => setTimeout(resolve, 500));
+        }
+        throw new Error(`port ${port} not ready`);
+      },
+    };
+  }
+
+  containerFetch(request: Request): Promise<Response> {
+    return fetch(request);
+  }
+
+  async destroy(): Promise<void> {
+    if (this.image) {
+      execFileSync('docker', ['rm', '-f', CONTAINER], { stdio: 'ignore' });
+      return;
+    }
+    this.child?.kill('SIGTERM');
+  }
+}

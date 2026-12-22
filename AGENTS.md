@@ -4,7 +4,7 @@ DonMerge is a Cloudflare Worker that runs AI code review on GitHub PRs via the `
 
 ## Stack
 - Runtime: Cloudflare Workers (TypeScript)
-- Framework: @flue/cloudflare
+- Framework: @flue/cloudflare (HTTP routes only); reviews run on OpenCode 2 via src/lib/opencode-runtime.ts
 - Storage: D1 (multi-tenant config), Durable Objects (ReviewProcessor, RateLimiter, TriageProcessor, Sandbox)
 - Workflows: Cloudflare Workflows (CodeReviewWorkflow)
 - Queues: Cloudflare Queues (code-review-jobs)
@@ -16,7 +16,9 @@ DonMerge is a Cloudflare Worker that runs AI code review on GitHub PRs via the `
 - `npm run test:watch` — Watch mode
 - `npm run test:coverage` — Coverage
 
-These MUST pass before any commit.
+- `npm run smoke:review` — One review against a real OpenCode server with a scripted model. Needs `opencode` on the PATH or `SMOKE_IMAGE`; CI runs it on every PR and before every deploy. Run it when changing the OpenCode version.
+
+The typecheck and tests MUST pass before any commit.
 
 ## Conventions
 - Worker name: `tableo-assitant-worker` (note: existing typo, intentional — do not "fix")
