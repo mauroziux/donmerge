@@ -10,7 +10,6 @@
 
 import { DurableObject } from 'cloudflare:workers';
 import { getSandbox } from '@cloudflare/sandbox';
-import { FlueRuntime } from '@flue/cloudflare';
 import * as v from 'valibot';
 
 import type {
@@ -35,6 +34,7 @@ import {
   type ModelConfig,
 } from '../../lib/llm-providers';
 import { destroySandbox, SANDBOX_SLEEP_AFTER } from '../../lib/sandbox-lifecycle';
+import { OpenCodeRuntime } from '../../lib/opencode-runtime';
 
 // State keys
 const STATE_KEYS = {
@@ -174,13 +174,12 @@ export class TriageProcessor extends DurableObject<EnvWithBindings> {
       context.githubToken
     );
 
-    // 2. Create shared sandbox+flue for both triage and auto-fix
+    // 2. Create shared sandbox and agent for both triage and auto-fix
     const sessionId = `triage-${context.jobId}`;
     const sandbox = getSandbox(this.env.Sandbox, sessionId, { sleepAfter: SANDBOX_SLEEP_AFTER });
     const gatewayEnabled = aiGatewayEnabled(this.env);
-    const flue = new FlueRuntime({
+    const agent = new OpenCodeRuntime({
       sandbox,
-      sessionId,
       workdir: '/home/user',
       // Gateway mode: single `aigateway` provider (CF AI Gateway owns the
       // fallback chain). Otherwise register Kimi/GLM as separate providers.
@@ -194,11 +193,11 @@ export class TriageProcessor extends DurableObject<EnvWithBindings> {
         KIMI_API_KEY: this.env.KIMI_API_KEY,
         GLM_API_KEY: this.env.GLM_API_KEY,
       });
-      await flue.setup();
+      await agent.setup();
 
     // 3. Run LLM triage
     console.log('Running LLM triage', { sourceFiles: sourceCode.size });
-    const output = await this.runLlmTriage(context, sourceCode, flue);
+    const output = await this.runLlmTriage(context, sourceCode, agent);
 
     // 4. Build result
     const result: TriageResult = {
@@ -225,7 +224,7 @@ export class TriageProcessor extends DurableObject<EnvWithBindings> {
             triageOutput: output,
           },
           this.env,
-          { sandbox, flue },
+          { sandbox },
         );
         if (prUrl) {
           result.fix_pr_url = prUrl;
@@ -281,7 +280,7 @@ export class TriageProcessor extends DurableObject<EnvWithBindings> {
   }
 
   /**
-   * Run the LLM triage using Flue.
+   * Run the LLM triage using OpenCode.
    *
    * Uses the primary model (default Kimi K3) and falls back to the configured
    * fallback model (default OpenAI gpt-4o) if the primary fails.
@@ -289,7 +288,7 @@ export class TriageProcessor extends DurableObject<EnvWithBindings> {
   private async runLlmTriage(
     context: TriageContext,
     sourceCode: Map<string, string>,
-    flue: FlueRuntime
+    agent: OpenCodeRuntime
   ): Promise<TriageOutput> {
     const gatewayEnabled = aiGatewayEnabled(this.env);
     let models: ModelConfig[];
@@ -327,7 +326,7 @@ export class TriageProcessor extends DurableObject<EnvWithBindings> {
       const model = models[i];
       const isLast = i === models.length - 1;
       try {
-        return await this.promptTriageForModel(flue, prompt, model);
+        return await this.promptTriageForModel(agent, prompt, model);
       } catch (error) {
         lastError = error;
         const msg = error instanceof Error ? error.message : String(error);
@@ -349,7 +348,7 @@ export class TriageProcessor extends DurableObject<EnvWithBindings> {
    * Run the triage prompt against a single model, with one format-correcting retry.
    */
   private async promptTriageForModel(
-    flue: FlueRuntime,
+    agent: OpenCodeRuntime,
     prompt: string,
     model: ModelConfig
   ): Promise<TriageOutput> {
@@ -362,7 +361,7 @@ export class TriageProcessor extends DurableObject<EnvWithBindings> {
     let response: string | undefined;
     try {
       response = await withTimeout(
-        flue.client.prompt(prompt, { model, result: v.string() }),
+        agent.client.prompt(prompt, { model }),
         120000,
         `LLM prompt timed out after 120s (${modelLabel})`
       );
@@ -393,7 +392,7 @@ export class TriageProcessor extends DurableObject<EnvWithBindings> {
     const retryPrompt = `${prompt}\n\n${promptErrorHint}`;
     try {
       response = await withTimeout(
-        flue.client.prompt(retryPrompt, { model, result: v.string() }),
+        agent.client.prompt(retryPrompt, { model }),
         120000,
         `LLM prompt timed out after 120s (${modelLabel})`
       );

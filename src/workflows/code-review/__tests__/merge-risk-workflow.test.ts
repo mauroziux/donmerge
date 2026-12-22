@@ -8,7 +8,7 @@ vi.mock('cloudflare:workers', () => ({
 }));
 vi.mock('cloudflare:workflows', () => ({ NonRetryableError: class extends Error {} }));
 vi.mock('@cloudflare/sandbox', () => ({ getSandbox: vi.fn() }));
-vi.mock('@flue/cloudflare', () => ({ FlueRuntime: class {} }));
+vi.mock('../../../lib/opencode-runtime', () => ({ OpenCodeRuntime: class {} }));
 
 const mockFetch = vi.fn();
 vi.stubGlobal('fetch', mockFetch);

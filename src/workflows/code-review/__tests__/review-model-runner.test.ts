@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import type { FlueRuntime } from '@flue/cloudflare';
+import type { OpenCodeRuntime } from '../../../lib/opencode-runtime';
 
 import {
   AllModelsFailedError,
@@ -21,8 +21,8 @@ const validReview = JSON.stringify({
   suggestions: [],
 });
 
-function runnerInput(prompt: FlueRuntime['client']['prompt']): {
-  flue: FlueRuntime;
+function runnerInput(prompt: OpenCodeRuntime['client']['prompt']): {
+  agent: OpenCodeRuntime;
   prompt: string;
   promptErrorHint: string;
   models: Array<{ providerID: string; modelID: string }>;
@@ -30,7 +30,7 @@ function runnerInput(prompt: FlueRuntime['client']['prompt']): {
   deadlineMs?: number;
 } {
   return {
-    flue: { client: { prompt } } as unknown as FlueRuntime,
+    agent: { client: { prompt } } as unknown as OpenCodeRuntime,
     prompt: 'Review this diff.',
     promptErrorHint: 'Return valid JSON.',
     models: [

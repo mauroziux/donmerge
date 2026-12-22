@@ -30,7 +30,7 @@ graph TD
     subgraph Pipeline ["CodeReviewWorkflow"]
         S1["1. Fetch PR Data<br/>& Check Run"]
         S2["2. Prepare Files<br/>Filters + Context"]
-        S3["3. Run LLM Review<br/>Sandbox + Flue"]
+        S3["3. Run LLM Review<br/>Sandbox + OpenCode"]
         S4["4. Publish Review<br/>Match + Dedup"]
     end
 
@@ -382,24 +382,24 @@ Broad exclude patterns can unintentionally hide important files from review. Kee
    ```
 4. **Remember that include overrides exclude** — a file matched by both `exclude` and `include` will be **included** in the review. The `include` list always wins.
 
-### Flue Architecture
+### OpenCode Architecture
 
-DonMerge uses [Flue](https://github.com/withastro/flue) for LLM orchestration inside a Cloudflare Workflow pipeline:
+DonMerge runs [OpenCode](https://opencode.ai) for LLM orchestration inside a Cloudflare Workflow pipeline:
 
 1. The **CodeReviewWorkflow** (Cloudflare Workflow) orchestrates the 4-step review pipeline with durable retries and timeouts
 2. Each review runs in a Cloudflare **Sandbox container**
-3. Flue's `@flue/cloudflare` runtime starts an **OpenCode server** inside the container
+3. `src/lib/opencode-runtime.ts` starts an **OpenCode 2 server** inside the container (version pinned in the `Dockerfile`)
 4. The OpenCode server proxies requests to the **OpenAI API** directly (not Cloudflare Workers AI)
 5. The `OPENAI_API_KEY` is injected into the container environment at runtime
 6. After the LLM responds, the **Quality Gate** filters findings before publishing to GitHub
 
 #### Output Format Instructions
 
-When `FlueClient.prompt()` is called with a `result` schema, it automatically appends `---RESULT_START---` and `---RESULT_END---` delimiter instructions to the prompt. The model is expected to wrap its output between these delimiters so Flue can extract the result.
+`OpenCodeRuntime.client.prompt()` automatically appends `---RESULT_START---` and `---RESULT_END---` delimiter instructions to the prompt. The model is expected to wrap its output between these delimiters so DonMerge can extract the result.
 
-**Important for prompt authors**: Avoid writing conflicting instructions like "Return ONLY valid JSON" in your prompts, since Flue's delimiter instructions already describe the output format. Use phrasing like "Produce your review as JSON matching this schema" instead.
+**Important for prompt authors**: Avoid writing conflicting instructions like "Return ONLY valid JSON" in your prompts, since the delimiter instructions already describe the output format. Use phrasing like "Produce your review as JSON matching this schema" instead.
 
-The review processor includes a **fallback extraction** mechanism: if Flue's delimiter extraction fails, it attempts to parse the raw model response as JSON directly using multi-strategy extraction (code fences, JSON boundaries).
+The review processor includes a **fallback extraction** mechanism: if delimiter extraction fails, it attempts to parse the raw model response as JSON directly using multi-strategy extraction (code fences, JSON boundaries).
 
 ### Multiple Base Branches
 

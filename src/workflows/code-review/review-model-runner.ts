@@ -1,5 +1,3 @@
-import * as v from 'valibot';
-import type { FlueRuntime } from '@flue/cloudflare';
 
 import type { PatternWeight, PreviousComment, ReviewResult } from './types';
 import {
@@ -14,6 +12,7 @@ import {
   validateReviewResult,
 } from './processor-utils';
 import type { ModelConfig } from '../../lib/llm-providers';
+import type { OpenCodeRuntime } from '../../lib/opencode-runtime';
 
 // Must stay well below the run-llm-review step timeout: when this equals/exceeds
 // it, the step dies before a timed-out model can fall back to the next one and
@@ -84,7 +83,7 @@ export function isTransientSandboxFailure(message: string): boolean {
 }
 
 interface ReviewModelRunnerInput {
-  flue: FlueRuntime;
+  agent: OpenCodeRuntime;
   prompt: string;
   promptErrorHint: string;
   models: ModelConfig[];
@@ -128,7 +127,7 @@ function parseValidatedReview(response: string):
 }
 
 async function promptForModel(
-  flue: FlueRuntime,
+  agent: OpenCodeRuntime,
   prompt: string,
   promptErrorHint: string,
   model: ModelConfig,
@@ -146,7 +145,7 @@ async function promptForModel(
     // budget is gone.
     const initialTimeoutMs = resolveCallTimeoutMs(modelLabel, deadlineMs);
     response = await withTimeout(
-      flue.client.prompt(prompt, { model, result: v.string() }),
+      agent.client.prompt(prompt, { model }),
       initialTimeoutMs,
       `LLM prompt timed out after ${REVIEW_MODEL_PROMPT_TIMEOUT_MS / 1000}s (${modelLabel})`,
     );
@@ -183,7 +182,7 @@ async function promptForModel(
   try {
     const retryTimeoutMs = resolveCallTimeoutMs(modelLabel, deadlineMs);
     response = await withTimeout(
-      flue.client.prompt(retryPrompt, { model, result: v.string() }),
+      agent.client.prompt(retryPrompt, { model }),
       retryTimeoutMs,
       `LLM prompt timed out after ${REVIEW_MODEL_PROMPT_TIMEOUT_MS / 1000}s (${modelLabel})`,
     );
@@ -230,7 +229,7 @@ async function promptForModel(
  * durable Workflow can fail without replaying the same exhausted chain.
  */
 export async function runReviewModels({
-  flue,
+  agent,
   prompt,
   promptErrorHint,
   models,
@@ -245,7 +244,7 @@ export async function runReviewModels({
     const attemptStartedAt = Date.now();
     try {
       const result = await promptForModel(
-        flue,
+        agent,
         prompt,
         promptErrorHint,
         model,

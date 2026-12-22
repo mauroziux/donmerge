@@ -41,6 +41,10 @@ jobs:
       - run: npm ci
       - run: npm test
 
+  review-smoke:
+    name: Review smoke test
+    uses: ./.github/workflows/review-smoke.yml
+
   model-sync-check:
     name: Model sync check
     runs-on: ubuntu-latest

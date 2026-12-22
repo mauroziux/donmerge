@@ -927,8 +927,6 @@ function buildPrBody(context: AutoFixContext, agentResult: AgentResult): string 
 /** Dependencies injected by the processor. */
 export interface AutoFixV2Deps {
   sandbox: AutoFixSandbox;
-  /** FlueRuntime — available for future use (e.g. provider routing). */
-  flue: unknown;
 }
 
 /**

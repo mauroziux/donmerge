@@ -10,7 +10,12 @@ on:
 #            e.g. https://tableo-assitant-worker.my-account.workers.dev
 
 jobs:
+  review-smoke:
+    name: Review smoke test
+    uses: ./.github/workflows/review-smoke.yml
+
   deploy:
+    needs: review-smoke
     name: Deploy to Cloudflare Workers
     runs-on: ubuntu-latest
     steps:

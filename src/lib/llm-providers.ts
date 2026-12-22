@@ -7,7 +7,7 @@
  * Kimi Code is fully OpenAI-compatible (same /chat/completions request/response
  * shape), so it is wired through two surfaces:
  *
- *   - Flue / OpenCode sandbox (code review + triage prompt): registered as a
+ *   - OpenCode sandbox (code review + triage prompt): registered as a
  *     custom "kimi" provider via `opencodeConfig` with a custom `baseURL`.
  *   - Direct fetch (triage auto-fix agent): `callOpenAI()` with a configurable
  *     `baseURL` and provider-specific API key.
@@ -32,6 +32,9 @@ export const OPENAI_BASE_URL = 'https://api.openai.com/v1';
 // routing config owns the fallback chain (e.g. DeepSeek -> GLM -> Llama) and
 // retries/caching, so DonMerge registers ONE provider and skips its app-layer
 // fallback. This collapses KIMI/GLM/OPENAI keys into one CF token.
+
+/** OpenCode 2 package for hosts that serve the OpenAI chat completions API. */
+export const OPENAI_COMPATIBLE_PACKAGE = 'aisdk:@ai-sdk/openai-compatible';
 
 /** Provider ID used when the AI Gateway is enabled. */
 export const AI_GATEWAY_PROVIDER_ID = 'aigateway';
@@ -100,16 +103,17 @@ export function buildAiGatewayProviderConfig(
 ): Record<string, unknown> {
   const modelId = aiGatewayModelId(routeName);
   return {
-    npm: '@ai-sdk/openai-compatible',
+    package: OPENAI_COMPATIBLE_PACKAGE,
     name: 'CF AI Gateway',
-    options: {
+    settings: {
       baseURL: compatUrl,
       apiKey: token,
     },
     models: {
       [modelId]: {
         name: `DonMerge gateway route: ${routeName}`,
-        options: {
+        // `body` fields are sent verbatim in the chat completions request.
+        body: {
           thinking: THINKING_DISABLED,
         },
       },
@@ -122,11 +126,11 @@ export function buildAiGatewayProviderConfig(
  * Replaces the per-provider kimi/glm config when the gateway is enabled.
  */
 export function buildAiGatewayOpencodeConfig(env: AiGatewayEnv): {
-  provider: Record<string, unknown>;
+  providers: Record<string, unknown>;
 } {
   const compatUrl = aiGatewayCompatUrl(env.CF_AI_GATEWAY_URL!);
   return {
-    provider: {
+    providers: {
       [AI_GATEWAY_PROVIDER_ID]: buildAiGatewayProviderConfig(
         env.CF_AI_GATEWAY_TOKEN!,
         compatUrl,
@@ -235,15 +239,15 @@ export function resolveOpenAIBaseURL(providerID: string): string {
  * Build a single OpenCode provider config entry for Kimi K3.
  *
  * Kimi Code is OpenAI-compatible, so we register it under the
- * `@ai-sdk/openai-compatible` package with a custom `baseURL`. OpenCode routes
+ * OpenAI-compatible package with a custom `baseURL`. OpenCode routes
  * model IDs like "kimi/k3" to this provider by matching the provider key
  * ("kimi") to the configured provider.
  */
 export function buildKimiProviderConfig(apiKey: string): Record<string, unknown> {
   return {
-    npm: '@ai-sdk/openai-compatible',
+    package: OPENAI_COMPATIBLE_PACKAGE,
     name: 'Kimi K3',
-    options: {
+    settings: {
       baseURL: KIMI_BASE_URL,
       apiKey,
     },
@@ -260,9 +264,9 @@ export function buildKimiProviderConfig(apiKey: string): Record<string, unknown>
  */
 export function buildGlmProviderConfig(apiKey: string): Record<string, unknown> {
   return {
-    npm: '@ai-sdk/openai-compatible',
+    package: OPENAI_COMPATIBLE_PACKAGE,
     name: 'GLM 5.2',
-    options: {
+    settings: {
       baseURL: GLM_BASE_URL,
       apiKey,
     },
@@ -275,13 +279,13 @@ export function buildGlmProviderConfig(apiKey: string): Record<string, unknown> 
 }
 
 /**
- * Build a full `opencodeConfig` object for the Flue sandbox, registering the
+ * Build a full `opencodeConfig` object for the OpenCode sandbox, registering the
  * Kimi and GLM providers so OpenCode can route model IDs like "kimi/k3" or "glm/5.2".
  */
 export function buildOpencodeConfig(
   kimiApiKey?: string,
   glmApiKey?: string
-): { provider: Record<string, unknown> } {
+): { providers: Record<string, unknown> } {
   const providers: Record<string, unknown> = {};
   if (kimiApiKey && kimiApiKey.trim()) {
     providers.kimi = buildKimiProviderConfig(kimiApiKey);
@@ -289,7 +293,7 @@ export function buildOpencodeConfig(
   if (glmApiKey && glmApiKey.trim()) {
     providers.glm = buildGlmProviderConfig(glmApiKey);
   }
-  return { provider: providers };
+  return { providers };
 }
 
 /**

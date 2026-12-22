@@ -28,8 +28,8 @@ vi.mock('cloudflare:workflows', () => ({ NonRetryableError: class extends Error 
 vi.mock('@cloudflare/sandbox', () => ({
   getSandbox: () => ({ setEnvVars: async () => {}, destroy: async () => {} }),
 }));
-vi.mock('@flue/cloudflare', () => ({
-  FlueRuntime: class {
+vi.mock('../../../lib/opencode-runtime', () => ({
+  OpenCodeRuntime: class {
     client = { prompt: async () => '' };
     async setup() {}
   },
