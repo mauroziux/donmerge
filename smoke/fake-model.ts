@@ -3,7 +3,7 @@ import type { AddressInfo } from 'node:net';
 
 export interface ModelRequest {
   authorization?: string;
-  body: { model: string; messages: Array<{ role: string; content: unknown }>; thinking?: unknown };
+  body: { model: string; messages: Array<{ role: string; content: unknown }>; thinking?: unknown; reasoning_effort?: unknown };
 }
 
 type Reply = { text: string } | { status: number; error: string };

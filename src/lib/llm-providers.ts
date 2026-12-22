@@ -76,8 +76,8 @@ export function aiGatewayModelId(routeName: string): string {
  * billed as output (the most expensive tier) and, with tight `max_tokens`,
  * reasoning alone can consume the budget and leave `content` empty. Reviews
  * are structured-JSON tasks: reasoning adds cost and latency with no quality
- * gain, so it is explicitly disabled. The same `thinking` object is valid for
- * the GLM (Z.AI) fallback hop in the gateway route.
+ * gain, so it is explicitly disabled. The GLM 5.2 hop in the gateway route takes
+ * the same object, but GLM 5.4 rejects it: thinking cannot be turned off there.
  */
 export const THINKING_DISABLED = { type: 'disabled' } as const;
 
@@ -169,9 +169,10 @@ export interface ModelConfig {
   modelID: string;
 }
 
-/** GLM coding-plan model that answers on GLM_BASE_URL (verified 200).
- * NOTE: '5.2' returns 400 "model does not exist" on the coding endpoint. */
-export const GLM_FALLBACK_MODEL = 'glm-4.7';
+/** GLM coding-plan model used when the gateway fails. This is the exact ID the
+ * API expects, prefix included ('5.2' returned 400 "model does not exist"), and
+ * the ID buildGlmProviderConfig registers in OpenCode. */
+export const GLM_FALLBACK_MODEL = 'glm-5.4';
 
 /**
  * Build the review model order. Primary (proven direct provider) goes first —
@@ -260,19 +261,25 @@ export function buildKimiProviderConfig(apiKey: string): Record<string, unknown>
 }
 
 /**
- * Build a single OpenCode provider config entry for GLM 5.2.
+ * Build a single OpenCode provider config entry for GLM 5.4.
+ *
+ * GLM 5.4 always reasons and defaults to `max` effort, which risks the
+ * per-prompt review timeout, so the lowest effort is requested instead.
  */
 export function buildGlmProviderConfig(apiKey: string): Record<string, unknown> {
   return {
     package: OPENAI_COMPATIBLE_PACKAGE,
-    name: 'GLM 5.2',
+    name: 'GLM 5.4',
     settings: {
       baseURL: GLM_BASE_URL,
       apiKey,
     },
     models: {
-      '5.2': {
-        name: 'GLM 5.2',
+      [GLM_FALLBACK_MODEL]: {
+        name: 'GLM 5.4',
+        body: {
+          reasoning_effort: 'low',
+        },
       },
     },
   };
@@ -280,7 +287,7 @@ export function buildGlmProviderConfig(apiKey: string): Record<string, unknown> 
 
 /**
  * Build a full `opencodeConfig` object for the OpenCode sandbox, registering the
- * Kimi and GLM providers so OpenCode can route model IDs like "kimi/k3" or "glm/5.2".
+ * Kimi and GLM providers so OpenCode can route model IDs like "kimi/k3" or "glm/glm-5.4".
  */
 export function buildOpencodeConfig(
   kimiApiKey?: string,

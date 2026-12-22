@@ -89,12 +89,15 @@ describe('llm-providers', () => {
 
   // ── buildGlmProviderConfig ────────────────────────────────────────────────
 
-  it('builds an OpenCode provider entry for GLM 5.2 with the GLM baseURL', () => {
+  it('builds an OpenCode provider entry for GLM 5.4 with the GLM baseURL', () => {
     const config = buildGlmProviderConfig('sk-glm-123');
     expect(config.package).toBe('aisdk:@ai-sdk/openai-compatible');
     expect((config.settings as Record<string, unknown>).baseURL).toBe(GLM_BASE_URL);
     expect((config.settings as Record<string, unknown>).apiKey).toBe('sk-glm-123');
-    expect((config.models as Record<string, unknown>)['5.2']).toBeDefined();
+    // GLM 5.4 rejects `thinking: disabled`; low effort is the least it allows.
+    expect(config.models).toEqual({
+      'glm-5.4': { name: 'GLM 5.4', body: { reasoning_effort: 'low' } },
+    });
   });
 
   // ── buildOpencodeConfig ────────────────────────────────────────────────────
@@ -191,6 +194,17 @@ describe('llm-providers', () => {
 });
 
 describe('review model fallback order', () => {
+  it('only falls back to a GLM model that is registered in OpenCode', () => {
+    const glm = resolveReviewModels({
+      primaryModel: { providerID: 'aigateway', modelID: 'dynamic/review' },
+      glmApiKey: 'glm-key',
+      fallbackModel: { providerID: 'openai', modelID: 'gpt-4o' },
+    }).find((model) => model.providerID === 'glm');
+    const registered = buildOpencodeConfig(undefined, 'glm-key').providers.glm as { models: object };
+
+    expect(Object.keys(registered.models)).toContain(glm?.modelID);
+  });
+
   it('primary first, then gateway and direct providers as fallbacks', () => {
     expect(resolveReviewModels({
       primaryModel: { providerID: 'kimi', modelID: 'k3' },
@@ -200,17 +214,17 @@ describe('review model fallback order', () => {
     })).toEqual([
       { providerID: 'kimi', modelID: 'k3' },
       { providerID: 'aigateway', modelID: 'dynamic/review' },
-      { providerID: 'glm', modelID: 'glm-4.7' },
+      { providerID: 'glm', modelID: 'glm-5.4' },
       { providerID: 'openai', modelID: 'gpt-4o' },
     ]);
   });
 
   it('does not duplicate the primary or fallback model', () => {
     expect(resolveReviewModels({
-      primaryModel: { providerID: 'glm', modelID: 'glm-4.7' },
+      primaryModel: { providerID: 'glm', modelID: 'glm-5.4' },
       glmApiKey: 'glm-key',
-      fallbackModel: { providerID: 'glm', modelID: 'glm-4.7' },
-    })).toEqual([{ providerID: 'glm', modelID: 'glm-4.7' }]);
+      fallbackModel: { providerID: 'glm', modelID: 'glm-5.4' },
+    })).toEqual([{ providerID: 'glm', modelID: 'glm-5.4' }]);
   });
 });
 

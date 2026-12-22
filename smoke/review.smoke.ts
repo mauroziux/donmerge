@@ -9,6 +9,8 @@ import {
   AI_GATEWAY_PROVIDER_ID,
   aiGatewayModelId,
   buildAiGatewayOpencodeConfig,
+  buildGlmProviderConfig,
+  GLM_FALLBACK_MODEL,
   THINKING_DISABLED,
 } from '../src/lib/llm-providers';
 import { OpenCodeRuntime } from '../src/lib/opencode-runtime';
@@ -19,6 +21,8 @@ import { LocalSandbox } from './local-sandbox';
 
 const ROUTE = 'smoke-route';
 const gatewayModel = { providerID: AI_GATEWAY_PROVIDER_ID, modelID: aiGatewayModelId(ROUTE) };
+
+const glmModel = { providerID: 'glm', modelID: GLM_FALLBACK_MODEL };
 
 const review = JSON.stringify({
   approved: false,
@@ -68,11 +72,19 @@ beforeAll(async () => {
     sandbox,
     workdir: sandbox.workdir,
     pollIntervalMs: 250,
-    opencodeConfig: buildAiGatewayOpencodeConfig({
-      CF_AI_GATEWAY_URL: `http://${sandbox.host}:${port}`,
-      CF_AI_GATEWAY_TOKEN: 'smoke-token',
-      CF_AI_GATEWAY_ROUTE: ROUTE,
-    }),
+    opencodeConfig: {
+      providers: {
+        ...buildAiGatewayOpencodeConfig({
+          CF_AI_GATEWAY_URL: `http://${sandbox.host}:${port}`,
+          CF_AI_GATEWAY_TOKEN: 'smoke-token',
+          CF_AI_GATEWAY_ROUTE: ROUTE,
+        }).providers,
+        glm: {
+          ...buildGlmProviderConfig('smoke-glm-key'),
+          settings: { baseURL: `http://${sandbox.host}:${port}`, apiKey: 'smoke-glm-key' },
+        },
+      },
+    },
   });
   await agent.setup();
 });
@@ -105,8 +117,14 @@ it('asks again when the model forgets the result markers', async () => {
   expect(model.requests).toHaveLength(2);
 });
 
-it('reports a provider error and falls back to the next model', async () => {
+it('falls back to GLM when the gateway fails', async () => {
   model.script({ status: 400, error: 'smoke provider error' }, { text: delimited });
 
-  expect((await runReview([gatewayModel, gatewayModel])).summary).toBe('The divisor is never checked.');
+  expect((await runReview([gatewayModel, glmModel])).summary).toBe('The divisor is never checked.');
+  const request = model.requests[1];
+  expect(request.authorization).toBe('Bearer smoke-glm-key');
+  expect(request.body.model).toBe('glm-5.4');
+  expect(request.body.reasoning_effort).toBe('low');
+  // GLM 5.4 rejects requests that turn thinking off.
+  expect(request.body.thinking).toBeUndefined();
 });

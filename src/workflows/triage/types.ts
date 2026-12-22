@@ -155,7 +155,7 @@ export interface TriageEnv {
   OPENAI_API_KEY: string;
   /** Kimi K3 API key (Kimi Code, OpenAI-compatible). Primary model when set. */
   KIMI_API_KEY?: string;
-  /** GLM 5.2 API key (Zhipu Coding Plan, OpenAI-compatible). */
+  /** GLM API key (Zhipu Coding Plan, OpenAI-compatible). */
   GLM_API_KEY?: string;
   ANTHROPIC_API_KEY?: string;
   /** Cloudflare AI Gateway — when all three are set, ALL LLM traffic routes through
