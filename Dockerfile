@@ -56,14 +56,17 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
 # -----------------------------------------------------------------------------
 # LAYER 4: Install OpenCode CLI (changes occasionally)
 # Download, install, and cleanup in single layer
-# Note: This is separate from system packages as it may update independently
+# Pinned: OpenCode 2 changed the server API that @cloudflare/sandbox and
+# @flue/cloudflare call, so an unpinned install breaks every review on deploy.
+# Upgrade it together with those packages.
 # -----------------------------------------------------------------------------
+ARG OPENCODE_VERSION=1.19.6
 RUN set -eux; \
     curl -fsSL https://opencode.ai/install -o /tmp/install-opencode.sh; \
-    bash /tmp/install-opencode.sh; \
+    bash /tmp/install-opencode.sh --version "${OPENCODE_VERSION}"; \
     rm -f /tmp/install-opencode.sh; \
-    # Verify installation
-    opencode --version
+    # Fail the build, not the reviews, if another version was installed
+    test "$(opencode --version)" = "${OPENCODE_VERSION}"
 
 # -----------------------------------------------------------------------------
 # LAYER 5: Project-Specific Setup (changes frequently)
