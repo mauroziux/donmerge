@@ -93,6 +93,10 @@ DonMerge installs as a GitHub App and automatically reviews PRs in configured re
 
 The reviewer and the finding verifier can read and search the whole repository at the reviewed commit, not only the diff, so a finding can be checked against callers, guards and contracts elsewhere. If the download fails, the review runs on the diff and says so.
 
+They can also read the source of the project's Composer packages, at the versions `composer.lock` pins, to check what Laravel or a library really does. Packages come from public GitHub without credentials and are never installed or run. Private packages, packages hosted elsewhere and npm packages are not included.
+
+A critical finding is published only with proof: the verifier must quote the code that makes it fail, and DonMerge looks each quote up in the file it names. The comment shows those quotes under **Evidence**. A critical without valid proof is withheld and listed in the review's verification notes, and the check stays neutral. This applies when `DONMERGE_VERIFY_FINDINGS` is `true`.
+
 The code under review is untrusted, so the model can only read and search files: no shell, no network, no edits, nothing outside the checkout. The GitHub token never enters the sandbox (the Worker passes GitHub's short-lived archive link instead), and only the keys of the models the run can use do. Config, plugins, symlinks and agent instruction files committed in a PR have no effect. `npm run smoke:review` checks this against a real OpenCode server.
 
 #### Merge-risk labels

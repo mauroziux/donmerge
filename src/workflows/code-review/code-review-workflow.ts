@@ -87,7 +87,8 @@ import { scopedMemoryEnabledForRepo } from './memory-rollout';
 import { citedLearningIds } from './memory-citations';
 import { destroySandbox, SANDBOX_SLEEP_AFTER } from '../../lib/sandbox-lifecycle';
 import { OpenCodeRuntime } from '../../lib/opencode-runtime';
-import { CHECKOUT_DIR, resolveArchiveUrl, unpackArchive } from '../../lib/repository-checkout';
+import { composerArchives, DEPENDENCIES_DIR, downloadDependencies } from '../../lib/dependency-checkout';
+import { CHECKOUT_DIR, readCheckedOutFile, resolveArchiveUrl, unpackArchive } from '../../lib/repository-checkout';
 import { AllModelsFailedError, runReviewModels, DEFAULT_REVIEW_TOTAL_BUDGET_MS } from './review-model-runner';
 import { PrHeadChangedError } from './review-snapshot';
 import { ErrorCode } from './error-codes';
@@ -1032,6 +1033,28 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
         });
       }
 
+      // The packages' source settles claims about framework behaviour. Without
+      // it the review goes on: those claims just cannot be proven.
+      const readRepositoryFile = (path: string) =>
+        readCheckedOutFile(sandbox, SANDBOX_WORKDIR, [CHECKOUT_DIR, DEPENDENCIES_DIR], path);
+      let dependenciesDir: string | undefined;
+      if (checkoutDir) {
+        try {
+          const startedAt = Date.now();
+          const lockFile = await readRepositoryFile(`${CHECKOUT_DIR}/composer.lock`);
+          const archives = lockFile ? composerArchives(lockFile) : [];
+          const ready = await downloadDependencies(sandbox, SANDBOX_WORKDIR, archives);
+          if (ready > 0) dependenciesDir = DEPENDENCIES_DIR;
+          if (archives.length > 0) {
+            console.log('[checkout] dependencies ready', { ready, requested: archives.length, durationMs: Date.now() - startedAt });
+          }
+        } catch (error) {
+          console.warn('[checkout] reviewing without dependencies', {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+
       await agent.setup();
 
       const promptErrorHint =
@@ -1117,6 +1140,7 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
             adversarial: this.env.DONMERGE_ADVERSARIAL_PROMPT === 'true',
             fileContents: await loadFileContext(chunk.map((file) => file.filename)),
             checkoutDir,
+            dependenciesDir,
           }
         );
       };
@@ -1228,6 +1252,8 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
           result,
           fileContents,
           checkoutDir,
+          dependenciesDir,
+          readFile: checkoutDir ? readRepositoryFile : undefined,
           verifySuggestions: true,
           deadlineMs,
         });
@@ -1259,6 +1285,7 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
             fileContents,
             filePatches: preparedFiles.filePatches,
             checkoutDir,
+            dependenciesDir,
             deadlineMs,
           });
           if (withdrawnThreads.length > 0) {

@@ -61,10 +61,12 @@ An earlier review of this change reported no blocking findings. You have NOT see
  * Tells the reviewer it can read the whole repository, and to use that to
  * discard its own false positives before reporting them.
  */
-export function repositoryAccessSection(checkoutDir: string): string {
+export function repositoryAccessSection(checkoutDir: string, dependenciesDir?: string): string {
   return `FULL REPOSITORY ACCESS:
 The complete repository at the reviewed commit is in \`${checkoutDir}/\`. Use the read, grep and glob tools on it. Independent lookups can run in the same turn.
 - Before reporting a finding, open the code that could prove it WRONG: the functions the changed lines call, the callers that reach them, validation, middleware, types, database constraints, and comments stating the behaviour is intentional. Report it only if it still holds.
+${dependenciesDir ? `- The source of the PHP packages the project uses is in \`${dependenciesDir}/{vendor}/{package}/\`, at the installed versions (e.g. \`${dependenciesDir}/laravel/framework/\`). Before claiming what a framework or library function returns, throws, catches or defaults to, open it there. A package that is not there could not be downloaded.
+` : ''}- Use severity="critical" only when you have opened the code that shows the failure happening. A fact you cannot check in these files (whether an image tag or release exists, what an external service returns) is never critical: what you remember may be out of date.
 - Never claim that something is missing, undefined, unused or unhandled without searching for it first. The copy leaves out symlinks and files the repository marks \`export-ignore\`, so not finding one of those proves nothing.
 - When a signature, contract, field or shared behaviour changes, search for the other places that use it and check they still work.
 - Look up only what decides a finding; you have a limited number of turns.

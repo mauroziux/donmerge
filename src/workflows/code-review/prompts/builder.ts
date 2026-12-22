@@ -72,6 +72,8 @@ export interface PromptBuilderOptions {
   fileContents?: Array<{ path: string; content: string }>;
   /** Directory with the whole repository at head, when the agent can read it. */
   checkoutDir?: string;
+  /** Directory with the source of the project's packages, when available. */
+  dependenciesDir?: string;
 }
 
 /**
@@ -250,7 +252,7 @@ export class ReviewPromptBuilder {
     }
 
     if (this.options.checkoutDir) {
-      this.addSection(repositoryAccessSection(this.options.checkoutDir));
+      this.addSection(repositoryAccessSection(this.options.checkoutDir, this.options.dependenciesDir));
     }
 
     // 11. Diff to review (with incremental scope note when applicable)

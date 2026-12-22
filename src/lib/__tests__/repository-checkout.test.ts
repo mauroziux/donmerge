@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { resolveArchiveUrl, stripCheckoutPrefix, unpackArchive } from '../repository-checkout';
+import { readCheckedOutFile, resolveArchiveUrl, stripCheckoutPrefix, unpackArchive } from '../repository-checkout';
 
 const target = { owner: 'org', repo: 'app', sha: 'abc123', token: 'ghs_secret' };
 const link = 'https://codeload.github.com/org/app/legacy.tar.gz/abc123?token=TEMP';
@@ -34,7 +34,7 @@ describe('resolveArchiveUrl', () => {
 
 describe('unpackArchive', () => {
   it('passes the link to one command only and keeps it out of the error', async () => {
-    const exec = vi.fn(async () => ({ success: false, exitCode: 22, stderr: `curl: 404 ${link}` }));
+    const exec = vi.fn(async () => ({ success: false, exitCode: 22, stdout: '', stderr: `curl: 404 ${link}` }));
     const error: Error = await unpackArchive({ exec }, '/home/user', link).catch((e) => e);
     expect(exec).toHaveBeenCalledWith(
       expect.not.stringContaining('TEMP'),
@@ -43,6 +43,33 @@ describe('unpackArchive', () => {
     expect(error.message).toContain('exit 22');
     expect(error.message).not.toContain('TEMP');
   });
+});
+
+describe('readCheckedOutFile', () => {
+  const files: Record<string, string> = {
+    '/home/user/pr-checkout/src/a.ts': 'app',
+    '/home/user/pr-dependencies/laravel/framework/src/Lock.php': 'package',
+    '/etc/passwd': 'secret',
+    '/home/user/.env': 'secret',
+  };
+  const readFile = vi.fn(async (path: string) => {
+    if (!(path in files)) throw new Error('not found');
+    return { content: files[path] };
+  });
+  const read = (path: string) =>
+    readCheckedOutFile({ readFile }, '/home/user', ['pr-checkout', 'pr-dependencies'], path);
+
+  it.each([
+    ['src/a.ts', 'app'],
+    ['pr-checkout/src/a.ts', 'app'],
+    ['/home/user/pr-checkout/src/a.ts', 'app'],
+    ['pr-dependencies/laravel/framework/src/Lock.php', 'package'],
+    ['laravel/framework/src/Lock.php', 'package'],
+    ['src/missing.ts', null],
+    ['/etc/passwd', null],
+    ['../.env', null],
+    ['pr-checkout/../../../etc/passwd', null],
+  ])('%s → %s', async (path, expected) => expect(await read(path)).toBe(expected));
 });
 
 describe('stripCheckoutPrefix', () => {

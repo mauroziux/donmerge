@@ -20,14 +20,21 @@ export const CHECKOUT_DIR = 'pr-checkout';
 const CHECKOUT_TIMEOUT_MS = 180_000;
 const ARCHIVE_ORIGIN = 'https://codeload.github.com/';
 
+/** Drop symlinks and disarm agent instruction files in an unpacked directory. */
+export function sanitizeCommand(dir: string): string {
+  return [
+    `find ${dir} -type l -delete`,
+    `find ${dir} -type f \\( -iname AGENTS.md -o -iname CLAUDE.md -o -iname CONTEXT.md \\) -exec mv {} {}.txt \\;`,
+  ].join(' && ');
+}
+
 const CHECKOUT_COMMAND = [
   `rm -rf ${CHECKOUT_DIR}`,
   `mkdir ${CHECKOUT_DIR}`,
   'curl -fsSL --retry 2 --max-time 120 -o /tmp/pr-checkout.tgz "$ARCHIVE_URL"',
   `tar -xzf /tmp/pr-checkout.tgz --strip-components=1 --no-same-owner -C ${CHECKOUT_DIR}`,
   'rm -f /tmp/pr-checkout.tgz',
-  `find ${CHECKOUT_DIR} -type l -delete`,
-  `find ${CHECKOUT_DIR} -type f \\( -iname AGENTS.md -o -iname CLAUDE.md -o -iname CONTEXT.md \\) -exec mv {} {}.txt \\;`,
+  sanitizeCommand(CHECKOUT_DIR),
 ].join(' && ');
 
 /** The part of a Cloudflare Sandbox a checkout needs. */
@@ -35,7 +42,12 @@ export interface CheckoutSandbox {
   exec(
     command: string,
     options: { cwd: string; env: Record<string, string>; timeout: number },
-  ): Promise<{ success: boolean; exitCode: number; stderr: string }>;
+  ): Promise<{ success: boolean; exitCode: number; stdout: string; stderr: string }>;
+}
+
+/** The part of a Cloudflare Sandbox needed to read a file back. */
+export interface FileSandbox {
+  readFile(path: string): Promise<{ content: string }>;
 }
 
 /** Exchange the GitHub token for a link that can only download this archive. */
@@ -82,4 +94,27 @@ export async function unpackArchive(sandbox: CheckoutSandbox, workdir: string, a
 /** Findings must use repository paths, even if the model copied one from a tool result. */
 export function stripCheckoutPrefix(path: string): string {
   return path.replace(new RegExp(`^(?:.*/)?${CHECKOUT_DIR}/`), '');
+}
+
+/**
+ * Read a file the model named, from the first of `dirs` that has it. The path
+ * is model output: it never leaves those directories.
+ */
+export async function readCheckedOutFile(
+  sandbox: FileSandbox,
+  workdir: string,
+  dirs: string[],
+  path: string,
+): Promise<string | null> {
+  const named = dirs.find((dir) => new RegExp(`(?:^|/)${dir}/`).test(path));
+  const relative = named ? path.slice(path.lastIndexOf(`${named}/`) + named.length + 1) : path.replace(/^\.\//, '');
+  if (!relative || relative.startsWith('/') || relative.split('/').includes('..')) return null;
+  for (const dir of named ? [named] : dirs) {
+    try {
+      return (await sandbox.readFile(`${workdir}/${dir}/${relative}`)).content;
+    } catch {
+      // Not in this directory.
+    }
+  }
+  return null;
 }
