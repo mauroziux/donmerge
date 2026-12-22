@@ -7,7 +7,7 @@
 
 import type { WorkerEnv, WebhookPayload, FastValidationResult, WebhookContext } from './types';
 import { verifyWebhookSignature, isRepoAllowed, resolveGitHubToken } from './github-auth';
-import { parseTrigger } from './triggers';
+import { isBareTrigger, parseTrigger } from './triggers';
 import { getReviewProcessor } from './processor';
 import { fetchCommentById, addCommentReaction, postReplyComment, isDonmergeBotAuthor, githubFetch } from './github-api';
 import { classifyCommandIntent } from './reply-classifier';
@@ -652,9 +652,10 @@ export async function processGitHubCodeReviewWebhook(
     context;
   const focusFiles = context.focusFiles;
 
-  // Every comment-based review trigger, including configured custom tags,
-  // must clear the intent gate before starting a review.
-  if (context.commentBody) {
+  // Every comment-based review trigger with text around the tag, including
+  // configured custom tags, must clear the intent gate before starting a
+  // review. A bare tag has nothing to classify: it is the documented command.
+  if (context.commentBody && !isBareTrigger(context.commentBody, env.REVIEW_TRIGGER)) {
     const intent = await classifyCommandIntent(env, context.commentBody);
     if (intent === 'question') {
       console.log('Command-shaped review trigger was a question — not starting review', {
