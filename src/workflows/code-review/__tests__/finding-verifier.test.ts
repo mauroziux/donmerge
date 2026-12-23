@@ -67,6 +67,7 @@ function review(comments: ReviewComment[]): ReviewResult {
 const verifierSupported = JSON.stringify({
   verdict: 'supported',
   explanation: 'The retry path reaches createBooking twice; no guard exists.',
+  evidence: [{ path: 'src/api/bookings.ts', quote: 'createBooking()' }],
 });
 const verifierRefuted = JSON.stringify({
   verdict: 'refuted',
@@ -174,7 +175,7 @@ describe('verifyReviewResult', () => {
     expect(output.result.lineComments).toHaveLength(1);
   });
 
-  it('keeps supported criticals untouched and passes suggestions through unverified', async () => {
+  it('keeps supported criticals with their evidence and passes suggestions through unverified', async () => {
     const promptFn = vi.fn(async () => verifierSupported);
     const input = review([critical(), suggestion()]);
 
@@ -293,6 +294,52 @@ describe('verifyReviewResult', () => {
     expect(output.result.criticalIssues).toHaveLength(1);
     expect(output.result.criticalIssues[0]).toContain('idempotency');
     expect(output.result.verificationPending).toBe(true);
+  });
+});
+
+describe('evidence for critical findings', () => {
+  const verify = (evidence: unknown, readFile?: (path: string) => Promise<string | null>) => verifyReviewResult({
+    promptFn: async () => JSON.stringify({ verdict: 'supported', explanation: 'It fails.', evidence }),
+    model: MODEL, repo: 'acme/rms', filePatches: PATCHES, result: review([critical()]), readFile,
+  });
+  const dependency = 'pr-dependencies/laravel/framework/src/Lock.php';
+  const readFile = async (path: string) =>
+    path === dependency ? '<?php\n\nif ($expired) {\n    throw new LockTimeoutException;\n}\n' : null;
+
+  it('publishes the code that proves it, with the line it is on', async () => {
+    const { result } = await verify([
+      { path: 'pr-checkout/src/api/bookings.ts', quote: 'createBooking()' },
+      { path: dependency, quote: 'if ($expired) {\n  throw new LockTimeoutException;' },
+    ], readFile);
+    expect(result.lineComments[0].body).toContain('📎 **Evidence:**\n- `src/api/bookings.ts`: `createBooking()`');
+    expect(result.lineComments[0].body).toContain(`- \`${dependency}:3\`: \`if ($expired) { throw new LockTimeoutException;\``);
+  });
+
+  it.each([
+    ['no evidence', undefined],
+    ['an empty list', []],
+    ['code that is not in the file', [{ path: dependency, quote: 'return false; // timed out' }]],
+    ['a file that does not exist', [{ path: 'src/missing.ts', quote: 'createBooking()' }]],
+    ['a quote too short to prove anything', [{ path: dependency, quote: '}' }]],
+    ['one real and one invented quote', [
+      { path: 'src/api/bookings.ts', quote: 'createBooking()' },
+      { path: dependency, quote: 'return false; // timed out' },
+    ]],
+  ])('withholds a supported critical with %s', async (_name, evidence) => {
+    const { result, notes } = await verify(evidence, readFile);
+    expect(result.lineComments).toEqual([]);
+    expect(notes[0]).toContain('insufficient_evidence');
+    expect(checkConclusion(hasBlockingFindings(result), undefined, result.verificationPending)).toBe('neutral');
+  });
+
+  it('does not block on a critical summary that points at no code', async () => {
+    const { result } = await verifyReviewResult({
+      promptFn: vi.fn(), model: MODEL, repo: 'acme/rms', filePatches: PATCHES,
+      result: { ...review([suggestion()]), criticalIssues: ['Payments may be charged twice.'] },
+    });
+    expect(result.criticalIssues).toEqual([]);
+    expect(result.summary).toContain('Payments may be charged twice.');
+    expect(checkConclusion(hasBlockingFindings(result), undefined, result.verificationPending)).toBe('neutral');
   });
 });
 

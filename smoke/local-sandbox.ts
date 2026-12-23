@@ -3,7 +3,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { OPENCODE_PORT, type OpenCodeSandbox } from '../src/lib/opencode-runtime';
-import type { CheckoutSandbox } from '../src/lib/repository-checkout';
+import type { CheckoutSandbox, FileSandbox } from '../src/lib/repository-checkout';
 
 const CONTAINER = `donmerge-smoke-${process.pid}`;
 
@@ -11,7 +11,7 @@ const CONTAINER = `donmerge-smoke-${process.pid}`;
  * Stand-in for the Cloudflare Sandbox: runs commands in the sandbox image when
  * SMOKE_IMAGE is set (what CI does), or directly on this machine otherwise.
  */
-export class LocalSandbox implements OpenCodeSandbox, CheckoutSandbox {
+export class LocalSandbox implements OpenCodeSandbox, CheckoutSandbox, FileSandbox {
   private readonly image = process.env.SMOKE_IMAGE;
   private readonly home = mkdtempSync(join(tmpdir(), 'donmerge-smoke-'));
   private child?: ChildProcess;
@@ -42,10 +42,18 @@ export class LocalSandbox implements OpenCodeSandbox, CheckoutSandbox {
 
   async exec(command: string, options: { cwd: string; env: Record<string, string>; timeout: number }) {
     const child = this.run(command, options.env, options.cwd);
+    let stdout = '';
     let stderr = '';
+    child.stdout?.on('data', (data) => (stdout += data));
     child.stderr?.on('data', (data) => (stderr += data));
     const exitCode = await new Promise<number>((resolve) => child.on('close', (code) => resolve(code ?? 1)));
-    return { success: exitCode === 0, exitCode, stderr };
+    return { success: exitCode === 0, exitCode, stdout, stderr };
+  }
+
+  async readFile(path: string) {
+    const result = await this.exec('cat -- "$FILE"', { cwd: this.workdir, env: { FILE: path }, timeout: 10_000 });
+    if (!result.success) throw new Error(result.stderr);
+    return { content: result.stdout };
   }
 
   async startProcess(command: string, options?: { env?: Record<string, string> }) {

@@ -3,7 +3,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
-  exec: vi.fn(async (_command: string, _options: unknown) => ({ success: true, exitCode: 0, stderr: '' })),
+  exec: vi.fn(async (_command: string, _options: unknown) => ({ success: true, exitCode: 0, stdout: '1', stderr: '' })),
+  readFile: vi.fn(async (_path: string): Promise<{ content: string }> => { throw new Error('not found'); }),
   runtimeOptions: [] as unknown[],
   review: vi.fn(async (_options: { prompt: string }) => ({
     approved: true,
@@ -28,7 +29,7 @@ vi.mock('cloudflare:workers', () => ({
 }));
 vi.mock('cloudflare:workflows', () => ({ NonRetryableError: class extends Error {} }));
 vi.mock('@cloudflare/sandbox', () => ({
-  getSandbox: () => ({ exec: mocks.exec, destroy: async () => {} }),
+  getSandbox: () => ({ exec: mocks.exec, readFile: mocks.readFile, destroy: async () => {} }),
 }));
 vi.mock('../../../lib/opencode-runtime', () => ({
   OpenCodeRuntime: class {
@@ -239,6 +240,22 @@ describe('repository access in the review workflow', () => {
     const received = JSON.stringify([mocks.exec.mock.calls, mocks.runtimeOptions]);
     for (const key of ['gateway-key', 'glm-key', 'openai-key']) expect(received).toContain(key);
     for (const key of ['github-token', 'kimi-key']) expect(received).not.toContain(key);
+  });
+
+  it('adds the packages the project uses when it has a composer.lock', async () => {
+    mocks.readFile.mockResolvedValueOnce({ content: JSON.stringify({ packages: [{
+      name: 'laravel/framework',
+      dist: { url: `https://api.github.com/repos/laravel/framework/zipball/${'a'.repeat(40)}` },
+    }] }) });
+    await review();
+    expect(mocks.readFile).toHaveBeenCalledWith('/home/user/pr-checkout/composer.lock');
+    expect(mocks.review.mock.calls[0][0].prompt).toContain('pr-dependencies/laravel/framework/');
+  });
+
+  it('reviews with the repository alone when the packages cannot be downloaded', async () => {
+    mocks.readFile.mockResolvedValueOnce({ content: 'not json' });
+    expect((await review()).withoutRepository).toBe(false);
+    expect(mocks.review.mock.calls[0][0].prompt).not.toContain('pr-dependencies');
   });
 
   it('still reviews the diff, and reports it, when the repository cannot be downloaded', async () => {

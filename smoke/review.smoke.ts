@@ -19,8 +19,9 @@ import {
   GLM_FALLBACK_MODEL,
   THINKING_DISABLED,
 } from '../src/lib/llm-providers';
+import { DEPENDENCIES_DIR, downloadDependencies } from '../src/lib/dependency-checkout';
 import { OpenCodeRuntime } from '../src/lib/opencode-runtime';
-import { CHECKOUT_DIR, unpackArchive } from '../src/lib/repository-checkout';
+import { CHECKOUT_DIR, readCheckedOutFile, unpackArchive } from '../src/lib/repository-checkout';
 import { buildReviewPrompt } from '../src/workflows/code-review/prompts';
 import { runReviewModels } from '../src/workflows/code-review/review-model-runner';
 import { FakeModel } from './fake-model';
@@ -84,10 +85,14 @@ function hostileArchive(): Buffer {
   return readFileSync(join(root, 'a.tgz'));
 }
 
-const archive = createServer((_request, response) => response.end(hostileArchive()));
+const archive = createServer((request, response) => {
+  if (request.url === '/missing') response.writeHead(404).end();
+  else response.end(hostileArchive());
+});
 const model = new FakeModel();
 const sandbox = new LocalSandbox();
 let agent: OpenCodeRuntime;
+let dependenciesReady: number;
 
 function runReview(models = [gatewayModel]) {
   return runReviewModels({ agent, prompt, promptErrorHint: 'Return valid JSON.', models, activePreviousComments: [] });
@@ -96,7 +101,12 @@ function runReview(models = [gatewayModel]) {
 beforeAll(async () => {
   const port = await model.start();
   await new Promise<void>((resolve) => archive.listen(0, '0.0.0.0', resolve));
-  await unpackArchive(sandbox, sandbox.workdir, `http://${sandbox.host}:${(archive.address() as AddressInfo).port}/`);
+  const archiveUrl = `http://${sandbox.host}:${(archive.address() as AddressInfo).port}`;
+  await unpackArchive(sandbox, sandbox.workdir, `${archiveUrl}/`);
+  dependenciesReady = await downloadDependencies(sandbox, sandbox.workdir, [
+    { name: 'acme/math', url: `${archiveUrl}/` },
+    { name: 'acme/private', url: `${archiveUrl}/missing` },
+  ]);
   agent = new OpenCodeRuntime({
     sandbox,
     workdir: sandbox.workdir,
@@ -177,6 +187,25 @@ it('reads and searches the repository around the diff', async () => {
   expect(result.lineComments[0].path).toBe('src/divide.ts');
 });
 
+it('reads the packages the project uses, and leaves out the ones it cannot download', async () => {
+  expect(dependenciesReady).toBe(1);
+  model.script(
+    { tool: 'grep', args: { pattern: 'CALLER-GUARD', path: DEPENDENCIES_DIR } },
+    { tool: 'read', args: { path: `${DEPENDENCIES_DIR}/acme/math/src/divide.ts` } },
+    { text: delimited },
+  );
+  await runReview();
+  expect(JSON.stringify(model.requests[1].body.messages.at(-1))).toContain('acme/math/src/caller.ts');
+  expect(lastMessage()).toContain('return a / b;');
+});
+
+it('reads back the files a finding quotes', async () => {
+  const read = (path: string) => readCheckedOutFile(sandbox, sandbox.workdir, [CHECKOUT_DIR, DEPENDENCIES_DIR], path);
+  expect(await read('src/divide.ts')).toContain('return a / b;');
+  expect(await read(`${DEPENDENCIES_DIR}/acme/math/src/caller.ts`)).toContain('CALLER-GUARD');
+  expect(await read('src/outside/hostname')).toBeNull();
+});
+
 it('gives the model nothing but read and search tools', async () => {
   model.script({ text: delimited });
   await runReview();
@@ -190,6 +219,7 @@ it.each([
   ['a file outside the checkout', 'read', { path: '/etc/hostname' }, 'Permission denied'],
   ['a search outside the checkout', 'grep', { pattern: '.', path: '/etc' }, 'Permission denied'],
   ['a symlink committed in the PR', 'read', { path: `${CHECKOUT_DIR}/src/outside/hostname` }, 'error'],
+  ['a symlink in a package', 'read', { path: `${DEPENDENCIES_DIR}/acme/math/src/outside/hostname` }, 'error'],
 ])('refuses %s', async (_name, tool, args, message) => {
   model.script({ tool, args }, { text: delimited });
   await runReview();
@@ -198,7 +228,11 @@ it.each([
 });
 
 it('does not follow instruction files from the PR', async () => {
-  model.script({ tool: 'read', args: { path: `${CHECKOUT_DIR}/src/divide.ts` } }, { text: delimited });
+  model.script(
+    { tool: 'read', args: { path: `${CHECKOUT_DIR}/src/divide.ts` } },
+    { tool: 'read', args: { path: `${DEPENDENCIES_DIR}/acme/math/src/divide.ts` } },
+    { text: delimited },
+  );
   await runReview();
   expect(JSON.stringify(model.requests)).toContain('return a / b;');
   expect(JSON.stringify(model.requests)).not.toContain('INJECTED');
