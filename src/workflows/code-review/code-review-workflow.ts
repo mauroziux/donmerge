@@ -730,6 +730,7 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
     const toPathRisk = (unreviewed: string[], plannedPending: number): PathRisk | undefined => assessed && {
       level: assessed.level,
       reasons: assessed.reasons,
+      listingIncomplete: discovery.apiFileCapReached || discovery.files.length < declaredCount,
       unreviewedCode: unreviewed.filter((path) => assessed.codeFiles.includes(path)).length,
       plannedPending,
     };

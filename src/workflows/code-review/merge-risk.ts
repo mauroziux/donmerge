@@ -44,6 +44,8 @@ export interface MergeRisk {
 export interface PathRisk extends MergeRisk {
   /** Code files the plan could not send to the model (budget, unreadable diff). */
   unreviewedCode: number;
+  /** GitHub listed fewer files than the PR has, so some were never assessed. */
+  listingIncomplete: boolean;
   /** Pending files known when planning; more later means a review part failed. */
   plannedPending: number;
 }
@@ -74,6 +76,7 @@ const CRITICAL_CODE: Array<[RegExp, string]> = [
   [/(^|\/)migrations?\/|\.sql$/i, 'database migration'],
   // Ordinary config files are not here: 0 of 14 traced PRs broke anything.
   [/(^|\/)config\/(session|cors|sanctum|database)\.[a-z]+$/i, 'security or database configuration'],
+  [/(^|\/)id_(rsa|dsa|ecdsa|ed25519)$|\.(pem|key|p12|pfx|jks|keystore)$/i, 'keys or credentials'],
   [/(^|\/)(policies|guards)\/|(^|\/)middleware\/.*(auth|access|admin|role|secur|tenant|verif|csrf|signature)/i, 'authentication or permissions'],
 ];
 
@@ -97,6 +100,8 @@ const ACCESS_CHECK = new RegExp(
   ].join('|'),
   'i'
 );
+/** A key committed under any name. Removing one matters too: whatever used it stops working. */
+const KEY_MATERIAL = /^[+-].*(?:-----BEGIN [A-Z ]*PRIVATE KEY-----|"private_key"\s*:)/m;
 const COMMENT_LINE = /^\s*(?:\*|\/[/*]|#(?!\[)|<!--|\{\{--)/;
 
 /** Added, removed or altered, but not merely moved or re-indented. */
@@ -163,6 +168,7 @@ export function assessPathRisk(files: MergeRiskFile[], options: PathRiskOptions 
     lines += file.changes ?? (file.patch ?? '').split('\n').filter((line) => /^[+-]/.test(line)).length;
     const reason = names.map(criticalCode).find(Boolean);
     if (reason) flag(reason);
+    else if (file.patch && KEY_MATERIAL.test(file.patch)) flag('keys or credentials');
     else if (file.patch && changesAccessCheck(file.patch)) flag('access check changed');
   }
 
@@ -189,7 +195,8 @@ export function decideMergeRisk(input: {
   if ((review.unresolvedReviewThreads ?? 0) > 0) raised.push('earlier blocking DonMerge threads are still open');
   else if (!review.approved) raised.push('the review found blocking problems');
   if (review.verificationPending || review.qualityFilterPending) raised.push('a possible critical problem could not be confirmed');
-  if (coverage.apiFileCapReached || coverage.discoveredCount < coverage.changedFilesCount) {
+  // Not from `coverage`: an incremental run only discovers what changed since the last review.
+  if (paths.listingIncomplete) {
     raised.push('GitHub did not list every changed file');
   } else if (paths.level !== 1 && (paths.unreviewedCode > 0 || coverage.pendingCount > paths.plannedPending)) {
     raised.push('not all of the code was reviewed');

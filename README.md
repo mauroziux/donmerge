@@ -110,6 +110,7 @@ A PR is `risk-3` when any of these is true:
 - **Size**: more than 400 changed lines of code. Docs, tests, translations and visual edits do not count.
 - **Money**: payments, billing, invoices, refunds, checkout.
 - **Access**: authentication, permissions, policies, security middleware, and any changed line that checks who may do something or which tenant a record belongs to (`authorize()`, `can:`, `hasRole()`, `abort(403)`, `scopeBindings()`…). A missing check is for the review to find, not this rule.
+- **Keys**: private keys and service-account files, also when they are removed, because whatever used them stops working.
 - **Data**: database migrations, SQL.
 - **Deployment**: CI, Docker, deploy scripts, dependencies, `.env` files, session/CORS/database config.
 - **The reviewer itself**: `.donmerge`, `AGENTS.md`, `CLAUDE.md` and files listed as `skills`.

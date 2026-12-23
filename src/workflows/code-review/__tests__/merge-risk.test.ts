@@ -60,6 +60,20 @@ describe('assessPathRisk', () => {
     it('ignores checks in tests', () => expect(at('+abort(403);', 'tests/a.php').level).toBe(1));
   });
 
+  it.each([
+    ['a key file', 'id_rsa', '-abc'],
+    ['a key under an innocent name', 'app/data.txt', '-  -----BEGIN RSA PRIVATE KEY-----'],
+    ['a service account', 'booking-api-123.json', '-  "private_key": "x",'],
+  ])('risk 3: %s, also when it is removed', (_name, path, line) => {
+    expect(assessPathRisk([file(path, { patch: `@@ -1 +0,0 @@\n${line}` })])).toMatchObject({ level: 3, reasons: [`keys or credentials (\`${path}\`)`] });
+  });
+
+  it('leaves test keys and code that only names a key alone', () => {
+    const at = (name: string, line: string) => assessPathRisk([file(name, { patch: `@@ -0,0 +1 @@\n${line}` })]).level;
+    expect(at('tests/fixtures/key.pem', '+-----BEGIN PRIVATE KEY-----')).toBe(1);
+    expect(at('config/services.php', "+'private_key' => env('SFTP_PRIVATE_KEY'),")).toBe(2);
+  });
+
   it('counts only lines of code towards the size limit', () => {
     const sized = (name: string, changes: number, config = {}) => assessPathRisk([file(name, { changes })], { config });
     expect(sized('app/a.php', 400).level).toBe(2);
@@ -96,7 +110,7 @@ describe('assessPathRisk', () => {
 
 describe('decideMergeRisk', () => {
   const coverage = { discoveredCount: 2, changedFilesCount: 2, pendingCount: 0 } as CoverageManifest;
-  const paths: PathRisk = { level: 2, reasons: ['r'], unreviewedCode: 0, plannedPending: 0 };
+  const paths: PathRisk = { level: 2, reasons: ['r'], unreviewedCode: 0, listingIncomplete: false, plannedPending: 0 };
   const decide = (over: { paths?: Partial<PathRisk>; review?: Partial<ReviewResult>; coverage?: Partial<CoverageManifest> } = {}) =>
     decideMergeRisk({
       paths: { ...paths, ...over.paths },
@@ -112,8 +126,7 @@ describe('decideMergeRisk', () => {
     for (const review of [{ approved: false }, { approved: false, unresolvedReviewThreads: 1 }, { verificationPending: true }, { qualityFilterPending: true }]) {
       expect(decide({ paths: { level: 1 }, review })).toBe(3);
     }
-    expect(decide({ paths: { level: 1 }, coverage: { apiFileCapReached: true } })).toBe(3);
-    expect(decide({ paths: { level: 1 }, coverage: { discoveredCount: 1 } })).toBe(3);
+    expect(decide({ paths: { level: 1, listingIncomplete: true } })).toBe(3);
   });
 
   it('needs every code file reviewed, but not every translation or image', () => {

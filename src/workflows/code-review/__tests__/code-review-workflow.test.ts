@@ -41,6 +41,7 @@ const mockFetch = vi.fn();
 vi.stubGlobal('fetch', mockFetch);
 
 import { CodeReviewWorkflow } from '../code-review-workflow';
+import { decideMergeRisk, type PathRisk } from '../merge-risk';
 import { buildReviewPrompt } from '../prompts';
 import { buildCurrentIssues } from '../issue-builder';
 import type { CoverageManifest } from '../review-coverage';
@@ -974,12 +975,15 @@ describe('prepareFiles', () => {
       base_ref: 'main', base_sha: 'basesha', last_reviewed_sha: 'previous-head', full_coverage: 1,
       incremental_eligible: eligible,
     }) }) }) };
-    const workflow = new CodeReviewWorkflow({} as never, { MAX_REVIEW_FILES: '50', DB: db } as never);
+    const { owner, repo } = prData();
+    const workflow = new CodeReviewWorkflow({} as never, { MAX_REVIEW_FILES: '50', DB: db, DONMERGE_RISK_LABEL_REPOS: `${owner}/${repo}` } as never);
     const processor = { isIncrementalBaselineUncertain: vi.fn(async () => uncertain) };
-    const prepared = await (workflow as unknown as { prepareFiles: (p: unknown, s: unknown, id: string) => Promise<WorkflowPreparedFiles> })
+    const prepared = await (workflow as unknown as { prepareFiles: (p: unknown, s: unknown, id: string) => Promise<WorkflowPreparedFiles & { pathRisk?: PathRisk }> })
       .prepareFiles({ ...prData(), retrigger: true, changedFilesCount: 2 }, processor, 'run');
     expect(prepared.filePatches.map(file => file.filename)).toEqual(expectedFiles);
     expect(Boolean(prepared.coverage.incrementalSince)).toBe(incremental);
+    // Reviewing only the new files is not GitHub failing to list the rest.
+    expect(decideMergeRisk({ paths: prepared.pathRisk!, review: { approved: true }, coverage: prepared.coverage }).level).toBe(2);
     expect(calls.some(url => url.includes('/compare/'))).toBe(eligible === 1 && !uncertain);
   });
 
