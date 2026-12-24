@@ -254,9 +254,12 @@ interface PromptFn {
 async function verifyCandidate(
   promptFn: PromptFn,
   model: ModelConfig,
-  args: { repo: string; candidate: ReviewComment; diffExcerpt: string | null; fullFile?: FileContent; checkoutDir?: string; dependenciesDir?: string }
+  args: { repo: string; candidate: ReviewComment; diffExcerpt: string | null; fullFile?: FileContent; checkoutDir?: string; dependenciesDir?: string },
+  rejectedEvidence?: string
 ): Promise<VerificationOutcome> {
-  const prompt = buildVerificationPrompt(args);
+  const prompt = rejectedEvidence
+    ? `${buildVerificationPrompt(args)}\n\nAn earlier answer said \`supported\` but its evidence was rejected: ${rejectedEvidence}. Decide again. If the claim holds, copy the code again exactly as it is in the file.`
+    : buildVerificationPrompt(args);
   try {
     const raw = await withTimeout(
       promptFn(prompt, { model, result: v.string() }),
@@ -299,27 +302,49 @@ function findQuote(content: string, quote: string): number | undefined {
   return at === -1 ? undefined : starts.filter(({ offset }) => offset <= at).at(-1)?.line;
 }
 
-/** Look every quote up in the file it names; null when one is missing or there are none. */
+/**
+ * The quote as given, then without what models copy along with it: line
+ * numbers from the read tool or diff markers. Every line must carry them.
+ */
+function quoteVariants(quote: string): string[] {
+  const lines = quote.split('\n').filter((line) => line.trim());
+  const variants = [quote];
+  for (const prefix of [/^\s*\d+(?::|\||\t) ?/, /^[+-]/]) {
+    if (lines.every((line) => prefix.test(line))) {
+      variants.push(lines.map((line) => line.replace(prefix, '')).join('\n'));
+    }
+  }
+  return variants;
+}
+
+/** Look every quote up in the file it names, or say why the evidence is rejected. */
 async function locateEvidence(
   evidence: Evidence[] | undefined,
   filePatches: FilePatch[],
   readCode: (path: string) => Promise<string | null>,
-): Promise<Evidence[] | null> {
-  if (!evidence?.length) return null;
+): Promise<{ located: Evidence[] } | { rejected: string }> {
+  if (!evidence?.length) return { rejected: 'no code was quoted' };
   const located: Evidence[] = [];
-  for (const { path: rawPath, quote } of evidence.slice(0, 3)) {
+  for (const { path: rawPath, quote: rawQuote } of evidence.slice(0, 3)) {
     const path = stripCheckoutPrefix(rawPath.trim());
     const content = await readCode(path);
-    const line = content === null ? undefined : findQuote(content, quote);
-    if (line === undefined) {
-      // Code the PR removes is only in the diff.
-      const patch = filePatches.find((file) => file.filename === path)?.patch;
-      const code = patch?.split('\n').filter((text) => !text.startsWith('@@')).map((text) => text.slice(1)).join('\n');
-      if (!code || findQuote(code, quote) === undefined) return null;
+    // Code the PR removes is only in the diff.
+    const patch = filePatches.find((file) => file.filename === path)?.patch;
+    const code = patch?.split('\n').filter((text) => !text.startsWith('@@')).map((text) => text.slice(1)).join('\n');
+    const match = quoteVariants(rawQuote)
+      .map((quote) => ({ quote, line: content === null ? undefined : findQuote(content, quote) }))
+      .find(({ quote, line }) => line !== undefined || (code !== undefined && findQuote(code, quote) !== undefined));
+    if (!match) {
+      const shown = `\`${collapse(rawQuote).replace(/`/g, "'").slice(0, MAX_PUBLISHED_QUOTE_CHARS)}\``;
+      return {
+        rejected: content === null && code === undefined
+          ? `the file \`${path}\` could not be read`
+          : `${shown} is not in \`${path}\``,
+      };
     }
-    located.push({ path, quote, line });
+    located.push({ path, ...match });
   }
-  return located;
+  return { located };
 }
 
 function withEvidence(comment: ReviewComment, evidence: Evidence[]): ReviewComment {
@@ -408,22 +433,37 @@ export async function verifyReviewResult(args: {
     }
 
     const evidence = verificationEvidence(comment, filePatches);
+    const verify = (rejectedEvidence?: string) =>
+      verifyCandidate(promptFn, model, { repo, candidate: comment, diffExcerpt: evidence, fullFile, checkoutDir, dependenciesDir }, rejectedEvidence);
     let outcome: VerificationOutcome = outOfTime()
       ? { verdict: 'insufficient_evidence' as const, explanation: 'the review time budget ran out before this finding could be verified' }
       : evidence === null && !fullFile && !checkoutDir
       ? { verdict: 'insufficient_evidence' as const, explanation: 'the complete diff hunk for this finding is unavailable or exceeds the verifier context limit' }
-      : await verifyCandidate(promptFn, model, { repo, candidate: comment, diffExcerpt: evidence, fullFile, checkoutDir, dependenciesDir });
+      : await verify();
 
     if (outcome.verdict === 'supported') {
-      const evidence = await locateEvidence(outcome.evidence, filePatches, readCode);
-      if (evidence) {
-        kept.push(withEvidence(comment, evidence));
-        continue;
+      let proof = await locateEvidence(outcome.evidence, filePatches, readCode);
+      if ('rejected' in proof && !outOfTime()) {
+        // A badly copied quote must not hide a real defect: ask once more.
+        console.log('[verifier] evidence rejected, asking again', { path: comment.path, line: comment.line, reason: proof.rejected });
+        const retry = await verify(proof.rejected);
+        if (retry.verdict === 'refuted') {
+          outcome = retry;
+        } else if (retry.verdict === 'supported') {
+          outcome = retry;
+          proof = await locateEvidence(retry.evidence, filePatches, readCode);
+        }
       }
-      outcome = {
-        verdict: 'insufficient_evidence',
-        explanation: `the code given as proof is missing or not in the file named. ${outcome.explanation}`,
-      };
+      if (outcome.verdict === 'supported') {
+        if ('located' in proof) {
+          kept.push(withEvidence(comment, proof.located));
+          continue;
+        }
+        outcome = {
+          verdict: 'insufficient_evidence',
+          explanation: `the code given as proof was rejected (${proof.rejected}). ${outcome.explanation}`,
+        };
+      }
     }
 
     if (outcome.verdict === 'insufficient_evidence') {
