@@ -332,6 +332,47 @@ describe('evidence for critical findings', () => {
     expect(checkConclusion(hasBlockingFindings(result), undefined, result.verificationPending)).toBe('neutral');
   });
 
+  it.each([
+    ['line numbers', '3: if ($expired) {\n4:     throw new LockTimeoutException;'],
+    ['diff markers', '+if ($expired) {\n+    throw new LockTimeoutException;'],
+  ])('accepts a quote copied with %s', async (_name, quote) => {
+    const { result } = await verify([{ path: dependency, quote }], readFile);
+    expect(result.lineComments[0].body).toContain(`- \`${dependency}:3\`: \`if ($expired) { throw new LockTimeoutException;\``);
+  });
+
+  describe('when the first quote is not in the file', () => {
+    const bad = JSON.stringify({ verdict: 'supported', explanation: 'It fails.', evidence: [{ path: dependency, quote: 'return false; // timed out' }] });
+    const run = async (second: object) => {
+      const promptFn = vi.fn().mockResolvedValueOnce(bad).mockResolvedValue(JSON.stringify(second));
+      const output = await verifyReviewResult({
+        promptFn, model: MODEL, repo: 'acme/rms', filePatches: PATCHES, result: review([critical()]), readFile,
+      });
+      return { ...output, promptFn };
+    };
+
+    it('asks once more, saying which quote was missing', async () => {
+      const { result, promptFn } = await run({
+        verdict: 'supported', explanation: 'It fails.', evidence: [{ path: dependency, quote: 'throw new LockTimeoutException;' }],
+      });
+      expect(result.lineComments[0].body).toContain(`${dependency}:4`);
+      expect(promptFn).toHaveBeenCalledTimes(2);
+      expect(promptFn.mock.calls[1][0]).toContain(`\`return false; // timed out\` is not in \`${dependency}\``);
+    });
+
+    it('accepts a refutation the second time', async () => {
+      const { result, notes } = await run({ verdict: 'refuted', explanation: 'It throws.' });
+      expect(result.lineComments).toEqual([]);
+      expect(notes[0]).toContain('(refuted): It throws.');
+    });
+
+    it('withholds it if the second quote is missing too, and says why', async () => {
+      const { result, notes, promptFn } = await run(JSON.parse(bad));
+      expect(result.lineComments).toEqual([]);
+      expect(notes[0]).toContain('is not in');
+      expect(promptFn).toHaveBeenCalledTimes(2);
+    });
+  });
+
   it('does not block on a critical summary that points at no code', async () => {
     const { result } = await verifyReviewResult({
       promptFn: vi.fn(), model: MODEL, repo: 'acme/rms', filePatches: PATCHES,
