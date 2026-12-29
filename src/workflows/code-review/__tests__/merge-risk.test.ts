@@ -74,6 +74,14 @@ describe('assessPathRisk', () => {
     expect(at('config/services.php', "+'private_key' => env('SFTP_PRIVATE_KEY'),")).toBe(2);
   });
 
+  it('trusts a title that says it is a security change, but only to raise the level', () => {
+    const at = (title: string, name = 'app/a.php') => assessPathRisk([file(name)], { title });
+    expect(at('fix: [TAB-1] [Security] A key can change any booking')).toMatchObject({ level: 3, reasons: ['the title says it is a security change'] });
+    expect(at('fix(security): Stop guest pages opening by booking number').level).toBe(3);
+    expect(at('fix: rename securityReview flag').level).toBe(2);
+    expect(at('docs(security): explain tokens', 'docs/a.md').level).toBe(1);
+  });
+
   it('counts only lines of code towards the size limit', () => {
     const sized = (name: string, changes: number, config = {}) => assessPathRisk([file(name, { changes })], { config });
     expect(sized('app/a.php', 400).level).toBe(2);
