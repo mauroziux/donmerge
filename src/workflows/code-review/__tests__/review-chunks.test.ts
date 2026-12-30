@@ -66,6 +66,23 @@ describe('reviewScopeNote', () => {
   });
 });
 
+describe('reviewScopeNote with tests outside the part', () => {
+  const note = (unseenTestFiles: string[]) =>
+    reviewScopeNote({ chunkIndex: 0, chunkCount: 1, otherReviewedFiles: [], unreviewedCount: 0, unseenTestFiles });
+
+  it('names the test files the model does not see', () => {
+    expect(note(['tests/Feature/Teo/TeoOperationsTest.php'])).toContain('- tests/Feature/Teo/TeoOperationsTest.php');
+    expect(note([])).toBeUndefined();
+  });
+
+  it('caps a long list and says how many are left', () => {
+    const text = note(Array.from({ length: 70 }, (_, i) => `tests/T${i}Test.php`))!;
+    expect(text).toContain('- tests/T59Test.php');
+    expect(text).not.toContain('- tests/T60Test.php');
+    expect(text).toContain('and 10 more');
+  });
+});
+
 describe('runChunkedReview', () => {
   it('runs every part in order and merges them', async () => {
     const runChunk = vi.fn(async (i: number) => result({ lineComments: [comment(`f${i}.ts`, 1)] }));

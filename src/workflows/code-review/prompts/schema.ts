@@ -14,7 +14,7 @@ export const REVIEW_OUTPUT_SCHEMA = `{
     "overview": "1-2 sentences describing what this PR does",
     "keyChanges": ["list of 3-5 main changes or additions"],
     "codeQuality": "Brief assessment: clean/well-structured/needs improvement/etc",
-    "testingNotes": "Observations about test coverage or testing needs",
+    "testingNotes": "What the tests in this diff check, or 'No tests in this diff.' Do not say that tests are missing or needed",
     "riskAssessment": "Low/Medium/High risk with brief explanation"
   },
   "lineComments": [
@@ -33,7 +33,7 @@ export const REVIEW_OUTPUT_SCHEMA = `{
   ],
   "resolvedComments": [list of previous comment IDs that are now fixed],
   "criticalIssues": ["brief summary of each critical issue"],
-  "suggestions": ["brief summary of each suggestion"],
+  "suggestions": ["brief summary of each non-blocking problem you confirmed in the code; naming tests that would be good to have is not one"],
   "fileSummaries": [
     {
       "path": "exact file path from diff",

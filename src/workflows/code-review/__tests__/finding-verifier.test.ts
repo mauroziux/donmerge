@@ -19,6 +19,7 @@ import {
   reverifyPriorThreads,
   parseVerifierResponse,
   verifyReviewResult,
+  verifySummarySuggestions,
 } from '../finding-verifier';
 import type { ModelConfig } from '../../../lib/llm-providers';
 import { hasBlockingFindings } from '../processor-utils';
@@ -526,5 +527,49 @@ describe('reverifyPriorThreads', () => {
     expect(await reverifyPriorThreads({ promptFn: never, model: MODEL, repo: 'rms', threads: [thread], fileContents: [] })).toEqual([]);
     expect(await reverifyPriorThreads({ promptFn: never, model: MODEL, repo: 'rms', threads: [thread], fileContents: [file], deadlineMs: 1, now: () => 2 })).toEqual([]);
     expect(never).not.toHaveBeenCalled();
+  });
+});
+
+describe('verifySummarySuggestions', () => {
+  const MISSING_TESTS = 'TrustProxies has no tests in this diff.';
+  const UNUSED_KEY = '.env.example still carries the unused TINY_MCE_API_KEY.';
+  const check = (promptFn: (prompt: string) => Promise<string>, overrides = {}) => verifySummarySuggestions({
+    promptFn, model: MODEL, repo: 'acme/rms', checkoutDir: 'pr-checkout',
+    testFiles: ['tests/Feature/ForwardedHeadersTest.php'],
+    result: { ...review([]), suggestions: [MISSING_TESTS, UNUSED_KEY] },
+    ...overrides,
+  });
+  const verdicts = (...list: Array<[number, string]>) =>
+    JSON.stringify({ verdicts: list.map(([id, verdict]) => ({ id, verdict, explanation: 'ForwardedHeadersTest covers it.' })) });
+
+  it('drops the refuted ones and keeps the rest', async () => {
+    const promptFn = vi.fn(async (_prompt: string) => verdicts([1, 'refuted'], [2, 'supported']));
+    const output = await check(promptFn);
+    expect(output.suggestions).toEqual([UNUSED_KEY]);
+    expect(output.approved).toBe(true);
+
+    const prompt = promptFn.mock.calls[0][0];
+    expect(prompt).toContain(`1. ${MISSING_TESTS}`);
+    expect(prompt).toContain('- tests/Feature/ForwardedHeadersTest.php');
+    expect(prompt).toContain('pr-checkout/');
+  });
+
+  it('keeps what it cannot decide or was not answered', async () => {
+    expect((await check(async () => verdicts([1, 'insufficient_evidence'], [9, 'refuted']))).suggestions)
+      .toEqual([MISSING_TESTS, UNUSED_KEY]);
+  });
+
+  it.each([
+    ['the model fails', async () => { throw new Error('gateway down'); }],
+    ['the answer is not valid', async () => 'All good!'],
+  ])('keeps them all when %s', async (_name, promptFn) => {
+    expect((await check(promptFn)).suggestions).toEqual([MISSING_TESTS, UNUSED_KEY]);
+  });
+
+  it('does not call the model with nothing to check or no time left', async () => {
+    const promptFn = vi.fn(async () => verdicts([1, 'refuted']));
+    await check(promptFn, { result: review([]) });
+    await check(promptFn, { deadlineMs: 1, now: () => 2 });
+    expect(promptFn).not.toHaveBeenCalled();
   });
 });

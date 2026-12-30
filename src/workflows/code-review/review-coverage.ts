@@ -165,6 +165,11 @@ export function fileReviewPriority(path: string): number {
   return 1;
 }
 
+/** Tests rank low, so on a large PR they are the first files left out of the prompt. */
+export function isTestFile(path: string): boolean {
+  return fileReviewPriority(path) === 3;
+}
+
 /** Stable sort by review priority (ties keep GitHub's order). */
 export function prioritizeFiles<T extends { filename: string }>(files: T[]): T[] {
   return files

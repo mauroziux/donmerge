@@ -93,7 +93,7 @@ import { AllModelsFailedError, runReviewModels, DEFAULT_REVIEW_TOTAL_BUDGET_MS }
 import { PrHeadChangedError } from './review-snapshot';
 import { ErrorCode } from './error-codes';
 import { assessPrRisk, shouldRunSecondPass } from './review-risk';
-import { mergeSecondPass, reverifyPriorThreads, verifyReviewResult, type FileContent, type WithdrawnThread } from './finding-verifier';
+import { mergeSecondPass, reverifyPriorThreads, verifyReviewResult, verifySummarySuggestions, type FileContent, type WithdrawnThread } from './finding-verifier';
 import { chunkDiffText, parseMaxReviewChunks, reviewScopeNote, runChunkedReview } from './review-chunks';
 import { getReviewState, recordReviewState } from './review-state';
 import { isTrivialChangeSet } from './trivial-pr';
@@ -109,6 +109,7 @@ import { applyRiskLabel, withdrawRiskVerdict } from './risk-labels';
 import {
   DEFAULT_DIFF_CHAR_BUDGET,
   buildCoverageManifest,
+  isTestFile,
   markFilesUnreviewed,
   partialScopeSummaryNote,
   planReviewFiles,
@@ -222,6 +223,8 @@ interface PreparedFiles {
    * Absent on runs planned before chunking existed: one part, all files.
    */
   reviewChunks?: string[][];
+  /** Test files the PR adds or changes, reviewed or not. */
+  testFiles?: string[];
 }
 
 interface LlmReviewResult {
@@ -941,6 +944,7 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
         plan.entries.filter((entry) => entry.status === 'pending-budget' || entry.status === 'no-patch').map((entry) => entry.path),
         coverage.pendingCount
       ),
+      testFiles: discovery.files.map((file) => file.filename).filter(isTestFile),
       reviewChunks: plan.chunks.map((chunk) => chunk.map((file) => file.filename)),
     };
   }
@@ -1133,6 +1137,7 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
               chunkCount: chunks.length,
               otherReviewedFiles: chunks.flatMap((other, i) => (i === index ? [] : other.map((file) => file.filename))),
               unreviewedCount,
+              unseenTestFiles: preparedFiles.testFiles?.filter((path) => !files.has(path)),
             }),
           },
           {
@@ -1265,6 +1270,18 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
           });
         }
         result = verified.result;
+        if (checkoutDir) {
+          result = await verifySummarySuggestions({
+            promptFn,
+            model: models[0],
+            repo: prData.repo,
+            result,
+            checkoutDir,
+            dependenciesDir,
+            testFiles: preparedFiles.testFiles,
+            deadlineMs,
+          });
+        }
 
         // Still-open prior threads not raised again this run: re-check them on
         // the current code and withdraw the ones that are refuted (a false

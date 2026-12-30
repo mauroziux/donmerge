@@ -6,6 +6,7 @@ const mocks = vi.hoisted(() => ({
   exec: vi.fn(async (_command: string, _options: unknown) => ({ success: true, exitCode: 0, stdout: '1', stderr: '' })),
   readFile: vi.fn(async (_path: string): Promise<{ content: string }> => { throw new Error('not found'); }),
   runtimeOptions: [] as unknown[],
+  prompt: vi.fn(async (_prompt: string) => ''),
   review: vi.fn(async (_options: { prompt: string }) => ({
     approved: true,
     summary: 'Considered learning #1.',
@@ -33,7 +34,7 @@ vi.mock('@cloudflare/sandbox', () => ({
 }));
 vi.mock('../../../lib/opencode-runtime', () => ({
   OpenCodeRuntime: class {
-    client = { prompt: async () => '' };
+    client = { prompt: mocks.prompt };
     constructor(options: unknown) { mocks.runtimeOptions.push(options); }
     async setup() {}
   },
@@ -204,7 +205,7 @@ describe('memory in the review workflow', () => {
 });
 
 describe('repository access in the review workflow', () => {
-  const review = () => {
+  const review = (extraEnv = {}, extraFiles = {}) => {
     const env = {
       Sandbox: {},
       CODEX_MODEL: 'aigateway/dynamic/route',
@@ -214,9 +215,10 @@ describe('repository access in the review workflow', () => {
       GLM_API_KEY: 'glm-key',
       OPENAI_API_KEY: 'openai-key',
       KIMI_API_KEY: 'kimi-key',
+      ...extraEnv,
     };
     const workflow = new CodeReviewWorkflow({} as never, env as never) as unknown as {
-      runLlmReview(prepared: unknown): Promise<{ withoutRepository?: boolean }>;
+      runLlmReview(prepared: unknown): Promise<{ withoutRepository?: boolean; result: { suggestions: string[] } }>;
     };
     mocks.review.mockClear();
     mocks.exec.mockClear();
@@ -230,6 +232,7 @@ describe('repository access in the review workflow', () => {
       repoContext: {},
       activePreviousComments: [],
       filePatches: [{ filename: 'src/a.ts', patch: '@@ -1 +1 @@\n+changed' }],
+      ...extraFiles,
     });
   };
 
@@ -263,5 +266,20 @@ describe('repository access in the review workflow', () => {
     expect((await review()).withoutRepository).toBe(true);
     expect(mocks.exec).not.toHaveBeenCalled();
     expect(mocks.review.mock.calls[0][0].prompt).not.toContain('FULL REPOSITORY ACCESS');
+  });
+
+  it('drops a suggestion that asks for tests the repository already has', async () => {
+    const clean = await mocks.review({ prompt: '' });
+    mocks.review.mockClear();
+    mocks.review.mockResolvedValueOnce({ ...clean, suggestions: ['No tests for a.ts.'] as never[] });
+    mocks.prompt.mockResolvedValueOnce(JSON.stringify({
+      verdicts: [{ id: 1, verdict: 'refuted', explanation: 'tests/a.test.ts covers it.' }],
+    }));
+
+    const { result } = await review({ DONMERGE_VERIFY_FINDINGS: 'true' }, { testFiles: ['tests/a.test.ts'] });
+
+    expect(result.suggestions).toEqual([]);
+    expect(mocks.review.mock.calls.at(-1)![0].prompt).toContain('- tests/a.test.ts');
+    expect(mocks.prompt.mock.calls.at(-1)![0]).toContain('- tests/a.test.ts');
   });
 });
