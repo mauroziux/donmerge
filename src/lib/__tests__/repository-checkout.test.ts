@@ -52,9 +52,11 @@ describe('readCheckedOutFile', () => {
     '/etc/passwd': 'secret',
     '/home/user/.env': 'secret',
   };
-  const readFile = vi.fn(async (path: string) => {
+  // Like the Cloudflare Sandbox: .php counts as binary unless the caller asks for text.
+  const readFile = vi.fn(async (path: string, options?: { encoding?: string }) => {
     if (!(path in files)) throw new Error('not found');
-    return { content: files[path] };
+    const binary = path.endsWith('.php') && options?.encoding !== 'utf-8';
+    return { content: binary ? Buffer.from(files[path]).toString('base64') : files[path] };
   });
   const read = (path: string) =>
     readCheckedOutFile({ readFile }, '/home/user', ['pr-checkout', 'pr-dependencies'], path);

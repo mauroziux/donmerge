@@ -50,10 +50,12 @@ export class LocalSandbox implements OpenCodeSandbox, CheckoutSandbox, FileSandb
     return { success: exitCode === 0, exitCode, stdout, stderr };
   }
 
-  async readFile(path: string) {
+  /** Like the Cloudflare Sandbox, returns .php files in base64 unless the caller asks for text. */
+  async readFile(path: string, options?: { encoding?: string }) {
     const result = await this.exec('cat -- "$FILE"', { cwd: this.workdir, env: { FILE: path }, timeout: 10_000 });
     if (!result.success) throw new Error(result.stderr);
-    return { content: result.stdout };
+    const binary = path.endsWith('.php') && options?.encoding !== 'utf-8';
+    return { content: binary ? Buffer.from(result.stdout).toString('base64') : result.stdout };
   }
 
   async startProcess(command: string, options?: { env?: Record<string, string> }) {

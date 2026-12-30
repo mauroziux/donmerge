@@ -47,7 +47,7 @@ export interface CheckoutSandbox {
 
 /** The part of a Cloudflare Sandbox needed to read a file back. */
 export interface FileSandbox {
-  readFile(path: string): Promise<{ content: string }>;
+  readFile(path: string, options: { encoding: 'utf-8' }): Promise<{ content: string }>;
 }
 
 /** Exchange the GitHub token for a link that can only download this archive. */
@@ -111,7 +111,8 @@ export async function readCheckedOutFile(
   if (!relative || relative.startsWith('/') || relative.split('/').includes('..')) return null;
   for (const dir of named ? [named] : dirs) {
     try {
-      return (await sandbox.readFile(`${workdir}/${dir}/${relative}`)).content;
+      // Without an encoding, the Sandbox takes .php files for binary and returns them in base64.
+      return (await sandbox.readFile(`${workdir}/${dir}/${relative}`, { encoding: 'utf-8' })).content;
     } catch {
       // Not in this directory.
     }

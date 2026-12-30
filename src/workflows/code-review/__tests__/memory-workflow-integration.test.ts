@@ -248,7 +248,7 @@ describe('repository access in the review workflow', () => {
       dist: { url: `https://api.github.com/repos/laravel/framework/zipball/${'a'.repeat(40)}` },
     }] }) });
     await review();
-    expect(mocks.readFile).toHaveBeenCalledWith('/home/user/pr-checkout/composer.lock');
+    expect(mocks.readFile).toHaveBeenCalledWith('/home/user/pr-checkout/composer.lock', { encoding: 'utf-8' });
     expect(mocks.review.mock.calls[0][0].prompt).toContain('pr-dependencies/laravel/framework/');
   });
 
