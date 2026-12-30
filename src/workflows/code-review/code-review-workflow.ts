@@ -1597,7 +1597,7 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
           coverage: preparedFiles.coverage,
         })
       : undefined;
-    const approve = mergeRisk !== undefined && mergeRisk.level < 3 && autoApproveEnabled(this.env, owner, repo);
+    const approve = mergeRisk?.level === 1 && autoApproveEnabled(this.env, owner, repo);
 
     const reviewNotes = [
       ...(llmResult.withoutRepository

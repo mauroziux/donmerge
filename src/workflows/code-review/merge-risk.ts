@@ -76,7 +76,6 @@ const CRITICAL_CODE: Array<[RegExp, string]> = [
   [/(^|\/)migrations?\/|\.sql$/i, 'database migration'],
   // Ordinary config files are not here: 0 of 14 traced PRs broke anything.
   [/(^|\/)config\/(session|cors|sanctum|database)\.[a-z]+$/i, 'security or database configuration'],
-  [/(^|\/)id_(rsa|dsa|ecdsa|ed25519)$|\.(pem|key|p12|pfx|jks|keystore)$/i, 'keys or credentials'],
   [/(^|\/)(policies|guards)\/|(^|\/)middleware\/.*(auth|access|admin|role|secur|tenant|verif|csrf|signature)/i, 'authentication or permissions'],
 ];
 
@@ -100,6 +99,7 @@ const ACCESS_CHECK = new RegExp(
   ].join('|'),
   'i'
 );
+const KEY_FILE = /(^|\/)id_(rsa|dsa|ecdsa|ed25519)$|\.(pem|key|p12|pfx|jks|keystore)$/i;
 /** A key committed under any name. Removing one matters too: whatever used it stops working. */
 const KEY_MATERIAL = /^[+-].*(?:-----BEGIN [A-Z ]*PRIVATE KEY-----|"private_key"\s*:)/m;
 /** Many access fixes look like ordinary code; their title is what gives them away. */
@@ -155,6 +155,7 @@ export function assessPathRisk(files: MergeRiskFile[], options: PathRiskOptions 
   const critical = new Map<string, string[]>();
   const codeFiles: string[] = [];
   let lines = 0;
+  let excluded = 0;
   for (const file of files) {
     // A rename is judged by both names, so moving code into docs/ stays visible.
     const names = file.previous_filename ? [file.filename, file.previous_filename] : [file.filename];
@@ -165,14 +166,23 @@ export function assessPathRisk(files: MergeRiskFile[], options: PathRiskOptions 
       flag(anywhere);
       continue;
     }
-    if (names.every((name) => INERT.test(name) || matchesAny(name, config?.low) || isExcluded(name))) continue;
+    if (names.every((name) => INERT.test(name) || matchesAny(name, config?.low))) continue;
+    if (names.some((name) => KEY_FILE.test(name)) || (file.patch && KEY_MATERIAL.test(file.patch))) {
+      codeFiles.push(file.filename);
+      flag('keys or credentials');
+      continue;
+    }
+    // Not reviewed, yet it may run in production (compiled assets): nobody can vouch for it.
+    if (names.every((name) => INERT.test(name) || matchesAny(name, config?.low) || isExcluded(name))) {
+      excluded += 1;
+      continue;
+    }
     if (names.length === 1 && isTemplateFile(file.filename) && file.patch && isPresentationalPatch(file.patch)) continue;
 
     codeFiles.push(file.filename);
     lines += file.changes ?? (file.patch ?? '').split('\n').filter((line) => /^[+-]/.test(line)).length;
     const reason = names.map(criticalCode).find(Boolean);
     if (reason) flag(reason);
-    else if (file.patch && KEY_MATERIAL.test(file.patch)) flag('keys or credentials');
     else if (file.patch && changesAccessCheck(file.patch)) flag('access check changed');
   }
 
@@ -185,7 +195,9 @@ export function assessPathRisk(files: MergeRiskFile[], options: PathRiskOptions 
 
   if (reasons.length > 0) return { level: 3, reasons, codeFiles };
   if (codeFiles.length === 0) {
-    return { level: 1, reasons: ['only docs, tests, translations, visual changes or files excluded in .donmerge'], codeFiles };
+    return excluded > 0
+      ? { level: 2, reasons: ['files excluded in .donmerge were not reviewed'], codeFiles }
+      : { level: 1, reasons: ['only docs, tests, translations or visual changes'], codeFiles };
   }
   return { level: 2, reasons: [`${lines} lines of code outside critical areas`], codeFiles };
 }

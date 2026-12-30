@@ -174,11 +174,18 @@ describe('merge-risk labels', () => {
 });
 
 describe('auto-approval', () => {
-  it('approves a clean risk 1 or 2 PR once the repo is opted in', async () => {
+  it('approves a clean risk 1 PR once the repo is opted in', async () => {
     const gh = fakeGitHub({ files: [doc] });
     await run(APPROVE_ON);
     expect(gh.posted.map((r) => r.event)).toEqual(['APPROVE']);
     expect([...gh.labels]).toEqual(['risk-1']);
+  });
+
+  it('never approves risk 2', async () => {
+    const gh = fakeGitHub({ files: [doc, src] });
+    await run(APPROVE_ON);
+    expect(gh.posted.map((r) => r.event)).toEqual(['COMMENT']);
+    expect([...gh.labels]).toEqual(['risk-2']);
   });
 
   it('falls back to a comment when GitHub refuses the approval', async () => {
