@@ -57,7 +57,7 @@ export interface WorkerEnv {
   DONMERGE_FILE_CONTEXT?: string;
   /** Comma-separated owner/repo list that gets merge-risk labels. Empty = off. */
   DONMERGE_RISK_LABEL_REPOS?: string;
-  /** Subset of the above where risk 1 and 2 PRs are also APPROVED. Empty = off. */
+  /** Subset of the above where risk 1 PRs are also APPROVED. Empty = off. */
   DONMERGE_AUTO_APPROVE_REPOS?: string;
   /** Max prompts a large PR is split into for review (default 3, max 6). */
   DONMERGE_MAX_REVIEW_CHUNKS?: string;

@@ -102,7 +102,8 @@ describe('assessPathRisk', () => {
       isExcluded: (path) => path.startsWith('generated/') || path === 'yarn.lock',
     }).level;
     expect(at('app/Views/Card.php')).toBe(1);
-    expect(at('generated/api.ts')).toBe(1);
+    expect(at('generated/api.ts')).toBe(2); // excluded means unreviewed, not harmless
+    expect(at('generated/server.key')).toBe(3);
     expect(at('docs/a.md')).toBe(1); // `low` adds to the built-in list
     for (const name of ['app/Booking/X.php', 'docs/legal/terms.md', 'docs/TESTING.md', 'package.json', 'yarn.lock', '.github/a.yml']) {
       expect(at(name)).toBe(3);

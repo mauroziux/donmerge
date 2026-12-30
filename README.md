@@ -144,9 +144,9 @@ risk:
   max_lines: 400       # changed lines of code before a PR is risk 3
 ```
 
-Files matched by `exclude` count as risk 1 unless they are dependencies, deployment files or reviewer instructions. A new push removes `risk-1` and `risk-2` immediately, before the debounced review runs. DonMerge owns these labels and recalculates them on each run, so a label changed by hand does not stick.
+Files matched by `exclude` are not reviewed, so a PR that changes them (a compiled asset, say) is at least risk 2, and risk 3 if they are dependencies, deployment files, keys or reviewer instructions. A new push removes `risk-1` and `risk-2` immediately, before the debounced review runs. DonMerge owns these labels and recalculates them on each run, so a label changed by hand does not stick.
 
-With `DONMERGE_AUTO_APPROVE_REPOS` set, a reviewed `risk-1` or `risk-2` PR also gets an approving review, dismissed on the next push. It is off by default. GitHub only counts reviews from accounts with write access towards required approvals; reports suggest an App needs `Contents: write` for that, so verify it on your repository first.
+With `DONMERGE_AUTO_APPROVE_REPOS` set, a reviewed `risk-1` PR also gets an approving review, dismissed on the next push. `risk-2` is never approved: in the first week of real labels, 6 of 14 were access or security fixes that a person should have seen. It is off by default. GitHub only counts reviews from accounts with write access towards required approvals; reports suggest an App needs `Contents: write` for that, so verify it on your repository first.
 
 #### Incremental review state
 
@@ -305,7 +305,7 @@ Key variables:
 | `DONMERGE_INCREMENTAL_REVIEW` | No | `false` disables incremental re-reviews (default on). See [Cost controls](#cost-controls-automatic-reviews). |
 | `DONMERGE_SKIP_TRIVIAL` | No | `false` reviews docs/lockfile-only PRs like any other (default: skip with a neutral check). See [Cost controls](#cost-controls-automatic-reviews). |
 | `DONMERGE_RISK_LABEL_REPOS` | No | Comma-separated `owner/repo` list that gets merge-risk labels (default: none). See [Merge-risk labels](#merge-risk-labels). |
-| `DONMERGE_AUTO_APPROVE_REPOS` | No | Subset of the above where risk 1 and 2 PRs are also approved (default: none). |
+| `DONMERGE_AUTO_APPROVE_REPOS` | No | Subset of the above where risk 1 PRs are also approved (default: none). |
 | `GITHUB_WEBHOOK_SECRET` | Webhook mode | Webhook signature validation |
 | `GITHUB_APP_ID` | Webhook mode | GitHub App ID |
 | `GITHUB_APP_PRIVATE_KEY` | Webhook mode | GitHub App private key (PEM) |
