@@ -20,6 +20,9 @@ export const MAX_REVIEW_CHUNKS_LIMIT = 6;
 /** A later chunk does not start with less than this left in the run budget. */
 export const MIN_CHUNK_REMAINING_MS = 6 * 60_000;
 
+/** At most this many unseen test files are named in the scope note. */
+const MAX_UNSEEN_TEST_FILES = 60;
+
 /** DONMERGE_MAX_REVIEW_CHUNKS → a sane chunk count (default 3, 1..6). */
 export function parseMaxReviewChunks(raw: string | undefined): number {
   const parsed = Number.parseInt(raw ?? '', 10);
@@ -41,9 +44,11 @@ export function reviewScopeNote(args: {
   chunkCount: number;
   otherReviewedFiles: string[];
   unreviewedCount: number;
+  /** Test files this PR changes that are not in this part's diff. */
+  unseenTestFiles?: string[];
 }): string | undefined {
-  const { chunkIndex, chunkCount, otherReviewedFiles, unreviewedCount } = args;
-  if (chunkCount <= 1 && unreviewedCount === 0) return undefined;
+  const { chunkIndex, chunkCount, otherReviewedFiles, unreviewedCount, unseenTestFiles = [] } = args;
+  if (chunkCount <= 1 && unreviewedCount === 0 && unseenTestFiles.length === 0) return undefined;
 
   const lines = ['REVIEW SCOPE:'];
   if (chunkCount > 1) {
@@ -61,6 +66,13 @@ export function reviewScopeNote(args: {
     lines.push(
       `${unreviewedCount} changed file(s) of this PR are NOT reviewed in this run (budget or repo policy).`
     );
+  }
+  if (unseenTestFiles.length > 0) {
+    const shown = unseenTestFiles.slice(0, MAX_UNSEEN_TEST_FILES).map((path) => `- ${path}`).join('\n');
+    const more = unseenTestFiles.length > MAX_UNSEEN_TEST_FILES
+      ? `\n- … and ${unseenTestFiles.length - MAX_UNSEEN_TEST_FILES} more`
+      : '';
+    lines.push(`This PR also changes these test files, which are not in the DIFF below:\n${shown}${more}`);
   }
   lines.push(
     'Your summary, prSummary and verdict must describe ONLY the code in the DIFF below.',
