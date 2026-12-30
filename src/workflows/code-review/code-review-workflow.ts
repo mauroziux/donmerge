@@ -724,6 +724,7 @@ export class CodeReviewWorkflow extends WorkflowEntrypoint<WorkflowEnv, Workflow
     const assessed = riskLabelsEnabled(this.env, owner, repo)
       ? assessPathRisk(discovery.files, {
           config: config?.risk,
+          title: prData.prTitle,
           policyPaths: config?.skills?.map((skill) => skill.path),
           isExcluded,
         })

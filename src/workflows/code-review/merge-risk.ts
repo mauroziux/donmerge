@@ -102,6 +102,8 @@ const ACCESS_CHECK = new RegExp(
 );
 /** A key committed under any name. Removing one matters too: whatever used it stops working. */
 const KEY_MATERIAL = /^[+-].*(?:-----BEGIN [A-Z ]*PRIVATE KEY-----|"private_key"\s*:)/m;
+/** Many access fixes look like ordinary code; their title is what gives them away. */
+const SECURITY_TITLE = /\b(?:security|vulnerabilit(?:y|ies)|CVE-\d+)\b/i;
 const COMMENT_LINE = /^\s*(?:\*|\/[/*]|#(?!\[)|<!--|\{\{--)/;
 
 /** Added, removed or altered, but not merely moved or re-indented. */
@@ -138,6 +140,8 @@ function criticalCode(path: string): string | undefined {
 
 export interface PathRiskOptions {
   config?: MergeRiskConfig;
+  /** Written by the author, so it can only raise the level. */
+  title?: string;
   /** Files the reviewer is instructed by (`skills` in .donmerge). */
   policyPaths?: string[];
   /** Files the repository told DonMerge not to review (generated, vendored). */
@@ -145,7 +149,7 @@ export interface PathRiskOptions {
 }
 
 export function assessPathRisk(files: MergeRiskFile[], options: PathRiskOptions = {}): MergeRisk & { codeFiles: string[] } {
-  const { config, policyPaths = [], isExcluded = () => false } = options;
+  const { config, title = '', policyPaths = [], isExcluded = () => false } = options;
   if (files.length === 0) return { level: 3, reasons: ['no files to assess'], codeFiles: [] };
 
   const critical = new Map<string, string[]>();
@@ -176,6 +180,8 @@ export function assessPathRisk(files: MergeRiskFile[], options: PathRiskOptions 
     `${reason} (${paths[0]}${paths.length > 1 ? ` and ${paths.length - 1} more` : ''})`);
   const maxLines = config?.max_lines ?? DEFAULT_MAX_CODE_LINES;
   if (lines > maxLines) reasons.push(`large change: ${lines} lines of code (limit ${maxLines})`);
+
+  if (codeFiles.length > 0 && SECURITY_TITLE.test(title)) reasons.push('the title says it is a security change');
 
   if (reasons.length > 0) return { level: 3, reasons, codeFiles };
   if (codeFiles.length === 0) {
